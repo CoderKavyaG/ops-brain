@@ -69,6 +69,8 @@ export class StateTransitionEngine {
   private readonly auditLog: AuditLogEntry[] = [];
   private readonly processedApprovals = new Map<string, TransitionResult>();
   private readonly processedActivations = new Map<string, TransitionResult>();
+  private readonly inFlightApprovals = new Map<string, Promise<TransitionResult>>();
+  private readonly inFlightActivations = new Map<string, Promise<TransitionResult>>();
 
   constructor(options: {
     client: NotionApiClient;
@@ -83,9 +85,31 @@ export class StateTransitionEngine {
 
   /**
    * Processes a human approval or rejection request.
-   * Transitions review status from READY_FOR_APPROVAL to APPROVED or REJECTED.
+   *
+   * Concurrency Semantics:
+   *  - Single-Process: Deduplicates concurrent in-flight requests for the same page/version/action
+   *    via an in-flight Promise map, ensuring exactly one transition executes and concurrent
+   *    callers receive identical idempotent results without race conditions.
+   *  - Multi-Process Limitation: The Notion REST API provides no native distributed locks or atomic CAS.
+   *    In multi-worker deployments, conflicting simultaneous writes are caught via post-write verification
+   *    and surfaced as CONFLICT, but full multi-process serialization requires an external distributed lock.
    */
   async processApproval(request: ApprovalRequest): Promise<TransitionResult> {
+    const lockKey = `${request.pageId}:${request.expectedVersion}:${request.action}`;
+    const inFlight = this.inFlightApprovals.get(lockKey);
+    if (inFlight) {
+      return inFlight;
+    }
+
+    const execPromise = this.executeProcessApproval(request).finally(() => {
+      this.inFlightApprovals.delete(lockKey);
+    });
+
+    this.inFlightApprovals.set(lockKey, execPromise);
+    return execPromise;
+  }
+
+  private async executeProcessApproval(request: ApprovalRequest): Promise<TransitionResult> {
     const diagnostics: Array<{ level: "INFO" | "WARNING" | "ERROR"; message: string }> = [];
     const timestamp = new Date().toISOString();
     const eventId = `audit-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -344,6 +368,15 @@ export class StateTransitionEngine {
 
     // Record review metadata on page if schema properties exist
     const reviewedByProp = this.schemaMapping?.mappedFields?.reviewedBy;
+    const reviewedAtProp = this.schemaMapping?.mappedFields?.reviewedAt;
+
+    if (!reviewedByProp || !reviewedAtProp) {
+      diagnostics.push({
+        level: "WARNING",
+        message: `Tasks schema lacks durable review metadata properties (${!reviewedByProp ? "'Reviewed By' " : ""}${!reviewedAtProp ? "'Reviewed At'" : ""}). Approval audit record is ephemeral (in-memory only) and cannot be durably written to Notion page.`,
+      });
+    }
+
     if (reviewedByProp && reviewedByProp.propertyType === "rich_text") {
       updatePayload[reviewedByProp.propertyName] = {
         rich_text: [
@@ -356,7 +389,6 @@ export class StateTransitionEngine {
       };
     }
 
-    const reviewedAtProp = this.schemaMapping?.mappedFields?.reviewedAt;
     if (reviewedAtProp) {
       if (reviewedAtProp.propertyType === "date") {
         updatePayload[reviewedAtProp.propertyName] = { date: { start: timestamp } };
@@ -530,6 +562,21 @@ export class StateTransitionEngine {
    *  - Preserves review status as APPROVED
    */
   async activateTask(request: ActivationRequest): Promise<TransitionResult> {
+    const lockKey = `${request.pageId}:${request.expectedVersion}:ACTIVATE`;
+    const inFlight = this.inFlightActivations.get(lockKey);
+    if (inFlight) {
+      return inFlight;
+    }
+
+    const execPromise = this.executeActivateTask(request).finally(() => {
+      this.inFlightActivations.delete(lockKey);
+    });
+
+    this.inFlightActivations.set(lockKey, execPromise);
+    return execPromise;
+  }
+
+  private async executeActivateTask(request: ActivationRequest): Promise<TransitionResult> {
     const diagnostics: Array<{ level: "INFO" | "WARNING" | "ERROR"; message: string }> = [];
     const timestamp = new Date().toISOString();
     const eventId = `audit-act-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;

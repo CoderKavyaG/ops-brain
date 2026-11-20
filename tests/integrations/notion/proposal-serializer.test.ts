@@ -114,7 +114,7 @@ describe("NotionProposalSerializer", () => {
     expect(calloutText).toContain("Due date 'next week' is ambiguous");
   });
 
-  it("computes a deterministic managed-fields snapshot hash and serializes to Proposal Hash", () => {
+  it("computes a deterministic canonical proposal hash and serializes to Proposal Hash", () => {
     const serialized = serializer.serialize({
       proposal: sampleTaskProposalForWriteBack,
       meetingId: "meet-sync-101",
@@ -123,14 +123,15 @@ describe("NotionProposalSerializer", () => {
     });
 
     expect(serialized.managedFieldsHash).toBeDefined();
-    expect(serialized.managedFieldsHash).toHaveLength(16);
+    expect(serialized.managedFieldsHash).toHaveLength(64); // Full deterministic SHA-256 canonical hash
+    expect(serialized.canonicalProposalHash).toBe(serialized.managedFieldsHash);
     expect(serialized.snapshot.title).toBe(sampleTaskProposalForWriteBack.title);
     expect(serialized.properties["Proposal Hash"]).toEqual({
-      rich_text: [{ type: "text", plain_text: serialized.managedFieldsHash, text: { content: serialized.managedFieldsHash } }],
+      rich_text: [{ type: "text", plain_text: serialized.canonicalProposalHash, text: { content: serialized.canonicalProposalHash } }],
     });
 
     const callout = serialized.children.find((b) => b.type === "callout");
-    expect(callout?.callout?.rich_text[0].plain_text).toContain(`Snapshot Hash: ${serialized.managedFieldsHash}`);
+    expect(callout?.callout?.rich_text[0].plain_text).toContain(`Snapshot Hash: ${serialized.canonicalProposalHash}`);
   });
 
   it("rejects unapproved select options rather than silently creating new tags in Notion", () => {

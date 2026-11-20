@@ -235,15 +235,16 @@ export class NotionProposalSerializer {
       projectId: proposal.project.status === "RESOLVED" ? proposal.project.resolvedProjectId : null,
       reviewStatus: proposal.reviewStatus,
     };
-    const managedFieldsHash = computeManagedFieldsHash(snapshot);
     const canonicalProposalHash = computeCanonicalProposalHash(proposal, {
       meetingId,
       sourceVersion: proposalVersion,
     });
+    // Unified canonical content hash: replaces legacy 5-field snapshot with full deterministic contract hash
+    const managedFieldsHash = canonicalProposalHash;
 
     if (mapping.mappedFields.proposalHash) {
       const propName = mapping.mappedFields.proposalHash.propertyName;
-      properties[propName] = { rich_text: toRichText(managedFieldsHash) };
+      properties[propName] = { rich_text: toRichText(canonicalProposalHash) };
     }
 
     // 10. Ambiguity Flags

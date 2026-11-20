@@ -1,6 +1,9 @@
 import { describe, it, expect, vi } from "vitest";
 import { NotionApiClient, NotionApiError } from "../../src/integrations/notion/client.js";
 import { StateTransitionEngine } from "../../src/engine/state-transition-engine.js";
+import { computeCanonicalProposalHash } from "../../src/engine/canonical-hash.js";
+import { NotionProposalSerializer } from "../../src/integrations/notion/proposal-serializer.js";
+import { sampleTaskProposalForWriteBack } from "../fixtures/notion-tasks-fixtures.js";
 import type {
   ActorAuthenticator,
   AuthenticatedActor,
@@ -801,5 +804,271 @@ describe("StateTransitionEngine (Milestones 7.3 & 7.3.1)", () => {
     expect(result.success).toBe(false);
     expect(result.auditEntry.toState).toBe("CONFLICT");
     expect(result.error).toContain("Concurrent edit conflict: live page content hash changed");
+  });
+
+  it("21. Invariant A: Canonical hash consistency across serializer, write-back, and state engine", async () => {
+    const serializer = new NotionProposalSerializer();
+    const proposal = sampleTaskProposalForWriteBack;
+    const meetingId = "meet-consistent-101";
+    const version = 1;
+
+    // 1. Serialization calculates canonical hash
+    const serialized = serializer.serialize({
+      proposal,
+      meetingId,
+      proposalVersion: version,
+      mapping: sampleSchemaMappingWithExecutionStatus,
+    });
+
+    const expectedCanonicalHash = computeCanonicalProposalHash(proposal, { meetingId, sourceVersion: version });
+    expect(serialized.canonicalProposalHash).toBe(expectedCanonicalHash);
+    expect(serialized.properties["Proposal Hash"]).toEqual({
+      rich_text: [{ type: "text", plain_text: expectedCanonicalHash, text: { content: expectedCanonicalHash } }],
+    });
+
+    // 2. State transition engine verifies the exact same canonical hash from live page
+    let updateCalls = 0;
+    const mockClient = new NotionApiClient({
+      apiKey: "secret_test_token",
+      fetchFn: vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+        if (init?.method === "PATCH") {
+          updateCalls++;
+          return new Response(JSON.stringify(createSampleLivePage({ status: "Approved", hash: expectedCanonicalHash })), { status: 200 });
+        }
+        return new Response(
+          JSON.stringify(createSampleLivePage({ status: updateCalls > 0 ? "Approved" : "Ready for Approval", hash: expectedCanonicalHash })),
+          { status: 200 }
+        );
+      }) as any,
+    });
+
+    const engine = new StateTransitionEngine({
+      client: mockClient,
+      authenticator,
+      schemaMapping: sampleSchemaMappingWithExecutionStatus,
+    });
+
+    const result = await engine.processApproval({
+      proposalId: proposal.id,
+      meetingId,
+      pageId: "page-test-101",
+      expectedVersion: version,
+      expectedHash: expectedCanonicalHash,
+      action: "APPROVE",
+      actorContext: { actorId: "user-alex" },
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.newState).toBe("APPROVED");
+  });
+
+  it("22. Invariant B: Source version invalidation — meeting source update invalidates previous approval even with identical task text", async () => {
+    const proposal = sampleTaskProposalForWriteBack;
+    const meetingId = "meet-source-v-101";
+
+    // Task text is 100% identical between version 1 and version 2
+    const hashV1 = computeCanonicalProposalHash(proposal, { meetingId, sourceVersion: 1 });
+    const hashV2 = computeCanonicalProposalHash(proposal, { meetingId, sourceVersion: 2 });
+
+    // The canonical hash MUST change when the source version increments
+    expect(hashV1).not.toBe(hashV2);
+
+    // Live Notion page has been upgraded to v2 because meeting notes were re-parsed
+    const livePageV2 = createSampleLivePage({ version: 2, hash: hashV2, status: "Ready for Approval" });
+
+    const mockClient = new NotionApiClient({
+      apiKey: "secret_test_token",
+      fetchFn: vi.fn(async () => new Response(JSON.stringify(livePageV2), { status: 200 })) as any,
+    });
+
+    const engine = new StateTransitionEngine({
+      client: mockClient,
+      authenticator,
+      schemaMapping: sampleSchemaMappingWithExecutionStatus,
+    });
+
+    // Case 1: Reviewer attempts to submit approval using stale version 1
+    const staleResult = await engine.processApproval({
+      proposalId: proposal.id,
+      meetingId,
+      pageId: "page-test-101",
+      expectedVersion: 1,
+      expectedHash: hashV1,
+      action: "APPROVE",
+      actorContext: { actorId: "user-alex" },
+    });
+
+    expect(staleResult.success).toBe(false);
+    expect(staleResult.error).toContain("Approval version v1 is stale; live Notion page is already at v2");
+
+    // Case 2: Reviewer attempts to approve v2 but with old v1 hash
+    const mismatchedHashResult = await engine.processApproval({
+      proposalId: proposal.id,
+      meetingId,
+      pageId: "page-test-101",
+      expectedVersion: 2,
+      expectedHash: hashV1,
+      action: "APPROVE",
+      actorContext: { actorId: "user-alex" },
+    });
+
+    expect(mismatchedHashResult.success).toBe(false);
+    expect(mismatchedHashResult.error).toContain("does not match the reviewed hash");
+  });
+
+  it("23. Invariant C: Approval metadata integrity — reviewer identity from authenticator, server clock timestamp, untrusted override immunity, and missing metadata warning", async () => {
+    let updateCalls = 0;
+
+    const mockClient = new NotionApiClient({
+      apiKey: "secret_test_token",
+      fetchFn: vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+        if (init?.method === "PATCH") {
+          updateCalls++;
+          return new Response(JSON.stringify(createSampleLivePage({ status: "Approved" })), { status: 200 });
+        }
+        return new Response(
+          JSON.stringify(createSampleLivePage({ status: updateCalls > 0 ? "Approved" : "Ready for Approval" })),
+          { status: 200 }
+        );
+      }) as any,
+    });
+
+    // Test with schema that lacks Reviewed By and Reviewed At
+    const engineWithoutMetadataProps = new StateTransitionEngine({
+      client: mockClient,
+      authenticator,
+      schemaMapping: sampleSchemaMappingWithExecutionStatus, // lacks reviewedBy and reviewedAt
+    });
+
+    const beforeCall = Date.now();
+    const result = await engineWithoutMetadataProps.processApproval({
+      proposalId: "PROP-1",
+      meetingId: "meet-101",
+      pageId: "page-test-101",
+      expectedVersion: 1,
+      expectedHash: "hash-123456",
+      action: "APPROVE",
+      // Untrusted caller tries to forge reviewer identity or inject spoofed timestamp
+      actorContext: {
+        actorId: "user-alex",
+        forgedName: "Spoofed Administrator",
+        forgedTimestamp: "1999-01-01T00:00:00Z",
+      } as any,
+    });
+    const afterCall = Date.now();
+
+    expect(result.success).toBe(true);
+    // Reviewer ID comes ONLY from trusted authenticator record
+    expect(result.auditEntry.actorId).toBe("user-alex");
+    expect(result.auditEntry.actorName).toBe("Alex Morgan"); // Resolved by authenticator, not spoofed
+    // Timestamp comes from server clock within execution window
+    const auditTime = new Date(result.auditEntry.timestamp).getTime();
+    expect(auditTime).toBeGreaterThanOrEqual(beforeCall);
+    expect(auditTime).toBeLessThanOrEqual(afterCall);
+
+    // Missing metadata configuration warning: cannot silently claim durable record
+    expect(
+      result.diagnostics.some((d) =>
+        d.level === "WARNING" && d.message.includes("Tasks schema lacks durable review metadata properties")
+      )
+    ).toBe(true);
+  });
+
+  it("24. Invariant D: Activation replay across fresh engine instance — recognizes already-active task without resetting or re-patching", async () => {
+    let updateCalls = 0;
+    // Live Notion page already has Execution Status = "In Progress" and Review Status = "Approved"
+    const activeLivePage = createSampleLivePage({
+      status: "Approved",
+      execStatus: "In Progress",
+      version: 1,
+      hash: "hash-123456",
+    });
+
+    const mockClient = new NotionApiClient({
+      apiKey: "secret_test_token",
+      fetchFn: vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+        if (init?.method === "PATCH") {
+          updateCalls++;
+          return new Response(JSON.stringify(activeLivePage), { status: 200 });
+        }
+        return new Response(JSON.stringify(activeLivePage), { status: 200 });
+      }) as any,
+    });
+
+    // Create a brand new, completely fresh StateTransitionEngine instance (no in-memory processedActivations cache)
+    const freshEngine = new StateTransitionEngine({
+      client: mockClient,
+      authenticator,
+      schemaMapping: sampleSchemaMappingWithExecutionStatus,
+    });
+
+    const result = await freshEngine.activateTask({
+      proposalId: "PROP-1",
+      meetingId: "meet-101",
+      pageId: "page-test-101",
+      expectedVersion: 1,
+      expectedHash: "hash-123456",
+      actorContext: { actorId: "user-alex" },
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.previousState).toBe("APPROVED");
+    expect(result.newState).toBe("ACTIVE");
+    // CRITICAL: ZERO patch calls made! Does not reset or re-patch already-active task
+    expect(updateCalls).toBe(0);
+    expect(result.diagnostics.some((d) => d.message.includes("already active on live page"))).toBe(true);
+  });
+
+  it("25. Invariant E: Concurrent approval — simultaneous identical requests execute exactly one transition without contradictory states", async () => {
+    let updateCalls = 0;
+    const mockClient = new NotionApiClient({
+      apiKey: "secret_test_token",
+      fetchFn: vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+        if (init?.method === "PATCH") {
+          updateCalls++;
+          // Simulate network latency during PATCH
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          return new Response(JSON.stringify(createSampleLivePage({ status: "Approved" })), { status: 200 });
+        }
+        return new Response(
+          JSON.stringify(createSampleLivePage({ status: updateCalls > 0 ? "Approved" : "Ready for Approval" })),
+          { status: 200 }
+        );
+      }) as any,
+    });
+
+    const engine = new StateTransitionEngine({
+      client: mockClient,
+      authenticator,
+      schemaMapping: sampleSchemaMappingWithExecutionStatus,
+    });
+
+    const request: ApprovalRequest = {
+      proposalId: "PROP-1",
+      meetingId: "meet-101",
+      pageId: "page-test-101",
+      expectedVersion: 1,
+      expectedHash: "hash-123456",
+      action: "APPROVE",
+      actorContext: { actorId: "user-alex" },
+    };
+
+    // Send two approval requests simultaneously
+    const [result1, result2] = await Promise.all([
+      engine.processApproval(request),
+      engine.processApproval(request),
+    ]);
+
+    // Both must succeed
+    expect(result1.success).toBe(true);
+    expect(result2.success).toBe(true);
+    expect(result1.newState).toBe("APPROVED");
+    expect(result2.newState).toBe("APPROVED");
+
+    // In-flight deduplication guarantees exactly ONE update call was executed!
+    expect(updateCalls).toBe(1);
+
+    // Both callers receive identical audit entry
+    expect(result1.auditEntry.id).toBe(result2.auditEntry.id);
   });
 });
