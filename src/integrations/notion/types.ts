@@ -166,6 +166,21 @@ export interface NotionPagePropertyRichText {
   rich_text: NotionRichTextItem[];
 }
 
+export interface NotionPagePropertyNumber {
+  type: "number";
+  number: number | null;
+}
+
+export interface NotionPagePropertyRelation {
+  type: "relation";
+  relation: Array<{ id: string }>;
+}
+
+export interface NotionPagePropertyStatus {
+  type: "status";
+  status: { id: string; name: string } | null;
+}
+
 export type NotionPageProperty =
   | NotionPagePropertyTitle
   | NotionPagePropertyDate
@@ -173,6 +188,9 @@ export type NotionPageProperty =
   | NotionPagePropertySelect
   | NotionPagePropertyMultiSelect
   | NotionPagePropertyRichText
+  | NotionPagePropertyNumber
+  | NotionPagePropertyRelation
+  | NotionPagePropertyStatus
   | { type: string; [key: string]: unknown };
 
 export interface NotionPageResponse {
@@ -182,12 +200,147 @@ export interface NotionPageResponse {
   created_by?: { id: string };
   last_edited_by?: { id: string };
   parent: {
-    type: "database_id" | "page_id" | "workspace";
+    type: "database_id" | "data_source_id" | "page_id" | "workspace";
     database_id?: string;
+    data_source_id?: string;
     page_id?: string;
   };
   archived: boolean;
   properties: Record<string, NotionPageProperty>;
+}
+
+/**
+ * Property Schema object representing a property definition in a Notion Data Source.
+ */
+export interface NotionPropertySchema {
+  id: string;
+  name: string;
+  type: string;
+  select?: { options: Array<{ id: string; name: string; color?: string }> };
+  multi_select?: { options: Array<{ id: string; name: string; color?: string }> };
+  status?: { options: Array<{ id: string; name: string; color?: string }> };
+  relation?: { database_id?: string; data_source_id?: string };
+  number?: { format?: string };
+  [key: string]: unknown;
+}
+
+/**
+ * Representation of a Notion Data Source (API 2026-03-11).
+ * In modern Notion, property schemas and database records belong to the data source.
+ */
+export interface NotionDataSourceResponse {
+  id: string;
+  name?: string;
+  parent?: {
+    type: "database_id" | "workspace";
+    database_id?: string;
+  };
+  properties: Record<string, NotionPropertySchema>;
+}
+
+/**
+ * Representation of a Notion Database (API 2026-03-11).
+ * Databases serve as containers referencing underlying data source(s).
+ */
+export interface NotionDatabaseResponse {
+  id: string;
+  title?: NotionRichTextItem[];
+  data_sources?: Array<{ id: string; name?: string }>;
+  properties?: Record<string, NotionPropertySchema>;
+}
+
+/**
+ * Candidate property mapping configuration for the Tasks database.
+ */
+export interface TasksPropertyMappingConfig {
+  titleField?: string;             // Candidate: "Name", "Task Name", "Title"
+  assigneeField?: string;          // Candidate: "Assignee", "Owner", "Person"
+  dueDateField?: string;           // Candidate: "Due Date", "Due", "Deadline"
+  projectField?: string;           // Candidate: "Project", "Projects"
+  executionStatusField?: string;   // Candidate: "Status", "Execution Status"
+  reviewStatusField?: string;      // Candidate: "Review Status", "Ops Brain Status"
+  sourceMeetingField?: string;     // Candidate: "Source Meeting", "Meeting"
+  proposalIdField?: string;        // Candidate: "Proposal ID", "Proposal Id"
+  proposalVersionField?: string;   // Candidate: "Proposal Version", "Version"
+  ambiguityFlagsField?: string;    // Candidate: "Ambiguity Flags", "Flags"
+}
+
+export type ProposalFieldKey =
+  | "title"
+  | "assignee"
+  | "dueDate"
+  | "project"
+  | "executionStatus"
+  | "reviewStatus"
+  | "sourceMeeting"
+  | "proposalId"
+  | "proposalVersion"
+  | "ambiguityFlags";
+
+/**
+ * Verified schema mapping result produced by TasksSchemaInspector.
+ */
+export interface ResolvedTasksSchemaMapping {
+  isValid: boolean;
+  dataSourceId: string;
+  databaseId: string;
+  mappedFields: Partial<
+    Record<
+      ProposalFieldKey,
+      { propertyName: string; propertyType: string; options?: string[] }
+    >
+  >;
+  unsupportedFields: Array<{
+    field: ProposalFieldKey;
+    propertyName: string;
+    expectedType: string;
+    actualType: string;
+    reason: string;
+  }>;
+  missingRequiredFields: string[];
+  diagnostics: Array<{
+    level: "INFO" | "WARNING" | "ERROR";
+    message: string;
+  }>;
+}
+
+/**
+ * Status of individual proposal write action.
+ */
+export type ProposalWriteStatus =
+  | "CREATED"
+  | "UPDATED"
+  | "SKIPPED_DUPLICATE"
+  | "CONFLICT_PRESERVED_HUMAN_EDIT"
+  | "FAILED";
+
+export interface ProposalWriteResult {
+  proposalId: string;
+  status: ProposalWriteStatus;
+  pageId?: string;
+  pageUrl?: string;
+  error?: string;
+  diagnostics: Array<{
+    level: "INFO" | "WARNING" | "ERROR";
+    message: string;
+  }>;
+}
+
+export interface TaskBatchWriteResult {
+  meetingId: string;
+  dataSourceId: string;
+  databaseId: string;
+  totalProposals: number;
+  created: number;
+  updated: number;
+  skippedDuplicate: number;
+  conflicts: number;
+  failed: number;
+  proposals: ProposalWriteResult[];
+  diagnostics: Array<{
+    level: "INFO" | "WARNING" | "ERROR";
+    message: string;
+  }>;
 }
 
 /**

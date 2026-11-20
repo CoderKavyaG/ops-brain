@@ -1,0 +1,379 @@
+import type { TaskProposal } from "../../contracts/task-proposal.js";
+import type {
+  ResolvedTasksSchemaMapping,
+  NotionBlockObject,
+  NotionRichTextItem,
+} from "./types.js";
+
+export interface SerializationOptions {
+  proposal: TaskProposal;
+  meetingId: string;
+  sourceMeetingUrl?: string;
+  proposalVersion?: number;
+  mapping: ResolvedTasksSchemaMapping;
+  // Optional Notion User ID resolver (internal member ID -> Notion User ID)
+  resolveNotionUserId?: (memberId: string) => string | undefined;
+  // Optional Project Page ID resolver (internal project ID -> Notion Project Page ID)
+  resolveNotionProjectId?: (projectId: string) => string | undefined;
+}
+
+export interface SerializedNotionProposal {
+  properties: Record<string, unknown>;
+  children: NotionBlockObject[];
+  externalProposalId: string;
+  proposalVersion: number;
+}
+
+/**
+ * Creates rich text array from plain text.
+ */
+function toRichText(text: string): NotionRichTextItem[] {
+  return [{ type: "text", plain_text: text, text: { content: text } }];
+}
+
+/**
+ * Serializes a TaskProposal into Notion page properties and informative content blocks.
+ * Designed for human review: transparently displays confidence, evidence quotes,
+ * ambiguity flags, and dependency warnings without presenting unverified model outputs as fact.
+ */
+export class NotionProposalSerializer {
+  serialize(options: SerializationOptions): SerializedNotionProposal {
+    const {
+      proposal,
+      meetingId,
+      sourceMeetingUrl,
+      proposalVersion = 1,
+      mapping,
+      resolveNotionUserId,
+      resolveNotionProjectId,
+    } = options;
+
+    const externalProposalId = `${meetingId}:${proposal.id}`;
+    const properties: Record<string, unknown> = {};
+
+    // 1. Task Title (Mandatory)
+    if (mapping.mappedFields.title) {
+      properties[mapping.mappedFields.title.propertyName] = {
+        title: toRichText(proposal.title),
+      };
+    }
+
+    // 2. Assignee / Owner
+    if (mapping.mappedFields.assignee) {
+      const propName = mapping.mappedFields.assignee.propertyName;
+      if (
+        proposal.owner.status === "RESOLVED" &&
+        proposal.owner.resolvedMemberId
+      ) {
+        const notionUserId = resolveNotionUserId
+          ? resolveNotionUserId(proposal.owner.resolvedMemberId)
+          : undefined;
+
+        if (notionUserId) {
+          properties[propName] = {
+            people: [{ object: "user", id: notionUserId }],
+          };
+        } else {
+          // If no mapped Notion user ID, leave unassigned in property
+          properties[propName] = { people: [] };
+        }
+      } else {
+        // UNASSIGNED, AMBIGUOUS, or UNRESOLVED
+        properties[propName] = { people: [] };
+      }
+    }
+
+    // 3. Due Date
+    if (mapping.mappedFields.dueDate) {
+      const propName = mapping.mappedFields.dueDate.propertyName;
+      if (
+        proposal.dueDate.status === "RESOLVED" &&
+        proposal.dueDate.resolvedDate
+      ) {
+        properties[propName] = {
+          date: { start: proposal.dueDate.resolvedDate },
+        };
+      } else {
+        properties[propName] = { date: null };
+      }
+    }
+
+    // 4. Project
+    if (mapping.mappedFields.project) {
+      const propConfig = mapping.mappedFields.project;
+      const propName = propConfig.propertyName;
+
+      if (
+        proposal.project.status === "RESOLVED" &&
+        proposal.project.resolvedProjectId
+      ) {
+        if (propConfig.propertyType === "relation") {
+          const projectPageId = resolveNotionProjectId
+            ? resolveNotionProjectId(proposal.project.resolvedProjectId)
+            : undefined;
+          if (projectPageId) {
+            properties[propName] = {
+              relation: [{ id: projectPageId }],
+            };
+          }
+        } else if (propConfig.propertyType === "select") {
+          const optionName =
+            proposal.project.rawMention ?? proposal.project.resolvedProjectId;
+          properties[propName] = { select: { name: optionName } };
+        } else if (propConfig.propertyType === "rich_text") {
+          properties[propName] = {
+            rich_text: toRichText(
+              proposal.project.rawMention ?? proposal.project.resolvedProjectId
+            ),
+          };
+        }
+      }
+    }
+
+    // 5. Review Status
+    if (mapping.mappedFields.reviewStatus) {
+      const propConfig = mapping.mappedFields.reviewStatus;
+      const propName = propConfig.propertyName;
+      const statusValue =
+        proposal.reviewStatus === "READY_FOR_APPROVAL"
+          ? "Ready for Approval"
+          : "Needs Clarification";
+
+      // Match against available options if defined
+      const matchedOption = propConfig.options?.find(
+        (opt) => opt.toLowerCase() === statusValue.toLowerCase()
+      ) ?? statusValue;
+
+      if (propConfig.propertyType === "status") {
+        properties[propName] = { status: { name: matchedOption } };
+      } else if (propConfig.propertyType === "select") {
+        properties[propName] = { select: { name: matchedOption } };
+      } else if (propConfig.propertyType === "multi_select") {
+        properties[propName] = { multi_select: [{ name: matchedOption }] };
+      }
+    }
+
+    // 6. Source Meeting Reference
+    if (mapping.mappedFields.sourceMeeting) {
+      const propConfig = mapping.mappedFields.sourceMeeting;
+      const propName = propConfig.propertyName;
+
+      if (propConfig.propertyType === "relation" && meetingId) {
+        // If meetingId is a Notion page UUID
+        const cleanMeetingId = meetingId.replace(/-/g, "");
+        if (/^[0-9a-f]{32}$/i.test(cleanMeetingId)) {
+          properties[propName] = { relation: [{ id: meetingId }] };
+        }
+      } else if (propConfig.propertyType === "url" && sourceMeetingUrl) {
+        properties[propName] = { url: sourceMeetingUrl };
+      } else if (propConfig.propertyType === "rich_text") {
+        properties[propName] = { rich_text: toRichText(`Meeting: ${meetingId}`) };
+      }
+    }
+
+    // 7. Stable Proposal ID
+    if (mapping.mappedFields.proposalId) {
+      const propName = mapping.mappedFields.proposalId.propertyName;
+      properties[propName] = { rich_text: toRichText(externalProposalId) };
+    }
+
+    // 8. Proposal Version
+    if (mapping.mappedFields.proposalVersion) {
+      const propConfig = mapping.mappedFields.proposalVersion;
+      const propName = propConfig.propertyName;
+      if (propConfig.propertyType === "number") {
+        properties[propName] = { number: proposalVersion };
+      } else {
+        properties[propName] = { rich_text: toRichText(String(proposalVersion)) };
+      }
+    }
+
+    // 9. Ambiguity Flags
+    if (mapping.mappedFields.ambiguityFlags && proposal.ambiguityFlags.length > 0) {
+      const propConfig = mapping.mappedFields.ambiguityFlags;
+      const propName = propConfig.propertyName;
+      if (propConfig.propertyType === "multi_select") {
+        properties[propName] = {
+          multi_select: proposal.ambiguityFlags.map((flag) => ({ name: flag })),
+        };
+      } else {
+        properties[propName] = {
+          rich_text: toRichText(proposal.ambiguityFlags.join(", ")),
+        };
+      }
+    }
+
+    // Build human-readable review content blocks
+    const children = this.buildPageContentBlocks(proposal, externalProposalId, proposalVersion);
+
+    return {
+      properties,
+      children,
+      externalProposalId,
+      proposalVersion,
+    };
+  }
+
+  private buildPageContentBlocks(
+    proposal: TaskProposal,
+    externalProposalId: string,
+    proposalVersion: number
+  ): NotionBlockObject[] {
+    const blocks: NotionBlockObject[] = [];
+
+    // Block 1: Review Callout Box with review status and ambiguity reasons
+    const isReady = proposal.reviewStatus === "READY_FOR_APPROVAL";
+    const statusHeader = isReady
+      ? "READY FOR APPROVAL"
+      : "NEEDS CLARIFICATION";
+
+    let calloutText = `Ops Brain Review Status: ${statusHeader}\nProposal ID: ${externalProposalId} (v${proposalVersion})`;
+    if (proposal.isConditional) {
+      calloutText += "\n⚠️ CONDITIONAL COMMITMENT: This task was identified as contingent upon an external event or approval.";
+    }
+    if (proposal.clarificationReasons.length > 0) {
+      calloutText += `\n\nClarification Required:\n• ${proposal.clarificationReasons.join("\n• ")}`;
+    }
+
+    blocks.push({
+      id: "callout-review",
+      type: "callout",
+      has_children: false,
+      callout: {
+        rich_text: toRichText(calloutText),
+      },
+    });
+
+    // Block 2: Evidence Quote and Provenance
+    blocks.push({
+      id: "heading-evidence",
+      type: "heading_3",
+      has_children: false,
+      heading_3: {
+        rich_text: toRichText("Transcript Evidence & Provenance"),
+      },
+    });
+
+    blocks.push({
+      id: "quote-evidence",
+      type: "quote",
+      has_children: false,
+      quote: {
+        rich_text: toRichText(`"${proposal.evidence.sourceQuote}"`),
+      },
+    });
+
+    blocks.push({
+      id: "p-disclaimer",
+      type: "paragraph",
+      has_children: false,
+      paragraph: {
+        rich_text: toRichText(
+          "Provenance note: The quote above was verified as present in the meeting transcript. Substring presence confirms discussion but does not evaluate semantic agreement, negation, or operational capacity."
+        ),
+      },
+    });
+
+    // Block 3: Description if present
+    if (proposal.description && proposal.description.trim()) {
+      blocks.push({
+        id: "heading-desc",
+        type: "heading_3",
+        has_children: false,
+        heading_3: {
+          rich_text: toRichText("Proposed Description"),
+        },
+      });
+      blocks.push({
+        id: "p-desc",
+        type: "paragraph",
+        has_children: false,
+        paragraph: {
+          rich_text: toRichText(proposal.description),
+        },
+      });
+    }
+
+    // Block 4: Proposed Resolution Breakdown
+    blocks.push({
+      id: "heading-summary",
+      type: "heading_3",
+      has_children: false,
+      heading_3: {
+        rich_text: toRichText("Proposed Resolution Details"),
+      },
+    });
+
+    const ownerSummary =
+      proposal.owner.status === "RESOLVED"
+        ? `Proposed Owner: Member ID [${proposal.owner.resolvedMemberId}] (Mention: "${proposal.owner.rawMention}")`
+        : `Proposed Owner: ${proposal.owner.status} (Mention: "${proposal.owner.rawMention ?? "None"}")`;
+
+    const dateSummary =
+      proposal.dueDate.status === "RESOLVED"
+        ? `Proposed Due Date: ${proposal.dueDate.resolvedDate} (Expression: "${proposal.dueDate.rawExpression}")`
+        : `Proposed Due Date: ${proposal.dueDate.status} (Expression: "${proposal.dueDate.rawExpression ?? "None"}" - ${proposal.dueDate.reason ?? ""})`;
+
+    const projectSummary =
+      proposal.project.status === "RESOLVED"
+        ? `Proposed Project: Project ID [${proposal.project.resolvedProjectId}] (Mention: "${proposal.project.rawMention}")`
+        : `Proposed Project: ${proposal.project.status} (Mention: "${proposal.project.rawMention ?? "None"}")`;
+
+    blocks.push({
+      id: "bullet-owner",
+      type: "bulleted_list_item",
+      has_children: false,
+      bulleted_list_item: { rich_text: toRichText(ownerSummary) },
+    });
+
+    blocks.push({
+      id: "bullet-date",
+      type: "bulleted_list_item",
+      has_children: false,
+      bulleted_list_item: { rich_text: toRichText(dateSummary) },
+    });
+
+    blocks.push({
+      id: "bullet-proj",
+      type: "bulleted_list_item",
+      has_children: false,
+      bulleted_list_item: { rich_text: toRichText(projectSummary) },
+    });
+
+    // Block 5: Dependencies
+    if (proposal.dependencies.relationships.length > 0) {
+      blocks.push({
+        id: "heading-deps",
+        type: "heading_3",
+        has_children: false,
+        heading_3: { rich_text: toRichText("Task Dependencies") },
+      });
+
+      for (let i = 0; i < proposal.dependencies.relationships.length; i++) {
+        const dep = proposal.dependencies.relationships[i];
+        const depText = `• [${dep.relationshipType}] Target: ${dep.targetTaskId ?? dep.rawReference} (Status: ${dep.resolutionStatus}) - Evidence: "${dep.evidenceQuote}"`;
+        blocks.push({
+          id: `p-dep-${i}`,
+          type: "paragraph",
+          has_children: false,
+          paragraph: { rich_text: toRichText(depText) },
+        });
+      }
+
+      if (proposal.dependencies.hasCycle) {
+        blocks.push({
+          id: "callout-cycle",
+          type: "callout",
+          has_children: false,
+          callout: {
+            rich_text: toRichText(
+              "⚠️ DEPENDENCY CYCLE DETECTED: This task is part of a circular blocking loop. Dependencies must be clarified or broken before execution."
+            ),
+          },
+        });
+      }
+    }
+
+    return blocks;
+  }
+}

@@ -4,6 +4,8 @@ import {
   type NotionPageResponse,
   type NotionBlockObject,
   type NotionBlockChildrenResponse,
+  type NotionDatabaseResponse,
+  type NotionDataSourceResponse,
 } from "./types.js";
 
 export interface NotionClientOptions {
@@ -64,6 +66,82 @@ export class NotionApiClient {
     const cleanId = pageId.replace(/-/g, "");
     const url = `${this.baseUrl}/pages/${cleanId}`;
     return this.request<NotionPageResponse>(url);
+  }
+
+  /**
+   * Fetches a Notion Database by ID.
+   * In Notion API 2026-03-11, this returns the database container and its referenced data sources.
+   */
+  async getDatabase(databaseId: string): Promise<NotionDatabaseResponse> {
+    const cleanId = databaseId.replace(/-/g, "");
+    const url = `${this.baseUrl}/databases/${cleanId}`;
+    return this.request<NotionDatabaseResponse>(url);
+  }
+
+  /**
+   * Fetches a Notion Data Source by ID (API 2026-03-11).
+   * Data sources define the property schemas and contain records.
+   */
+  async getDataSource(dataSourceId: string): Promise<NotionDataSourceResponse> {
+    const cleanId = dataSourceId.replace(/-/g, "");
+    const url = `${this.baseUrl}/data_sources/${cleanId}`;
+    return this.request<NotionDataSourceResponse>(url);
+  }
+
+  /**
+   * Queries pages in a data source or database.
+   */
+  async queryDataSource(
+    dataSourceOrDbId: string,
+    filterPayload: Record<string, unknown> = {}
+  ): Promise<{ results: NotionPageResponse[]; has_more: boolean; next_cursor: string | null }> {
+    const cleanId = dataSourceOrDbId.replace(/-/g, "");
+    // Support querying via data source endpoint or fallback database endpoint
+    const url = `${this.baseUrl}/databases/${cleanId}/query`;
+    return this.request<{
+      results: NotionPageResponse[];
+      has_more: boolean;
+      next_cursor: string | null;
+    }>(url, {
+      method: "POST",
+      body: JSON.stringify(filterPayload),
+    });
+  }
+
+  /**
+   * Creates a new page in a data source or database.
+   */
+  async createPage(payload: {
+    parent:
+      | { type: "data_source_id"; data_source_id: string }
+      | { type: "database_id"; database_id: string }
+      | { type: "page_id"; page_id: string };
+    properties: Record<string, unknown>;
+    children?: NotionBlockObject[];
+  }): Promise<NotionPageResponse> {
+    const url = `${this.baseUrl}/pages`;
+    return this.request<NotionPageResponse>(url, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  /**
+   * Updates an existing page properties or archive status.
+   */
+  async updatePage(
+    pageId: string,
+    payload: {
+      properties?: Record<string, unknown>;
+      archived?: boolean;
+    }
+  ): Promise<NotionPageResponse> {
+    const cleanId = pageId.replace(/-/g, "");
+    const url = `${this.baseUrl}/pages/${cleanId}`;
+    return this.request<NotionPageResponse>(url, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    });
   }
 
   /**
