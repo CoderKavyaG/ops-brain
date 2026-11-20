@@ -14,6 +14,7 @@ const DEFAULT_CANDIDATE_NAMES: Record<ProposalFieldKey, string[]> = {
   assignee: ["Assignee", "Owner", "Assigned To", "Person", "assignee", "owner"],
   dueDate: ["Due Date", "Due", "Deadline", "Target Date", "due_date"],
   project: ["Project", "Projects", "Initiative", "project"],
+  dependencies: ["Dependencies", "Dependency", "Depends On", "Blocked By", "dependencies", "dependency"],
   executionStatus: ["Execution Status", "task_status"],
   reviewStatus: ["Review Status", "Ops Brain Status", "Approval Status", "Review"],
   sourceMeeting: ["Source Meeting", "Meeting", "Meeting Notes", "source_meeting"],
@@ -195,6 +196,37 @@ export class TasksSchemaInspector {
       claimedProperties,
       userConfig
     );
+
+    // 4b. Dependencies Property Check (must be 'relation' targeting Tasks self-relation)
+    this.inspectField(
+      "dependencies",
+      userConfig.dependenciesField,
+      ["relation"],
+      schemaProperties,
+      mappedFields,
+      unsupportedFields,
+      diagnostics,
+      claimedProperties,
+      userConfig
+    );
+
+    if (mappedFields.dependencies) {
+      const prop = schemaProperties[mappedFields.dependencies.propertyName];
+      if (prop?.type === "relation") {
+        const target = prop.relation?.data_source_id ?? prop.relation?.database_id;
+        const cleanTarget = target ? target.replace(/-/g, "").toLowerCase() : "";
+        const cleanDb = databaseId ? databaseId.replace(/-/g, "").toLowerCase() : "";
+        const cleanDs = dataSourceId ? dataSourceId.replace(/-/g, "").toLowerCase() : "";
+
+        if (cleanTarget && cleanTarget !== cleanDb && cleanTarget !== cleanDs) {
+          diagnostics.push({
+            level: "ERROR",
+            message: `Relation property "${mappedFields.dependencies.propertyName}" targets "${target}", but must be a self-relation targeting the Tasks data source/database ("${dataSourceId}" or "${databaseId}").`,
+          });
+          delete mappedFields.dependencies;
+        }
+      }
+    }
 
     // 5. Execution Status Property Check (supports 'status', 'select')
     this.inspectField(

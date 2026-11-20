@@ -1,5 +1,6 @@
 import {
   NOTION_API_VERSION,
+  NOTION_LEGACY_API_VERSION,
   NOTION_BASE_URL,
   type NotionPageResponse,
   type NotionBlockObject,
@@ -26,6 +27,23 @@ export class NotionApiError extends Error {
     super(message);
     this.name = "NotionApiError";
   }
+}
+
+function sanitizeBlockForNotionApi(block: Record<string, unknown>): Record<string, unknown> {
+  const sanitized = { ...block };
+  if (
+    typeof sanitized.id === "string" &&
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sanitized.id)
+  ) {
+    delete sanitized.id;
+  }
+  delete sanitized.has_children;
+  if (Array.isArray(sanitized.children)) {
+    sanitized.children = sanitized.children.map((child: any) =>
+      typeof child === "object" && child !== null ? sanitizeBlockForNotionApi(child) : child
+    );
+  }
+  return sanitized;
 }
 
 /**
@@ -118,6 +136,69 @@ export class NotionApiClient {
   }
 
   /**
+   * Creates a new database in a parent page (POST /v1/databases).
+   * Uses 2022-06-28 legacy database creation contract to ensure property schemas
+   * are synchronously initialized and mapped into the underlying 2026-03-11 data source.
+   */
+  async createDatabase(payload: {
+    parent: { type: "page_id"; page_id: string };
+    title?: Array<{ type: "text"; text: { content: string } }>;
+    properties: Record<string, unknown>;
+  }): Promise<NotionDatabaseResponse> {
+    const url = `${this.baseUrl}/databases`;
+    return this.request<NotionDatabaseResponse>(url, {
+      method: "POST",
+      headers: {
+        "Notion-Version": NOTION_LEGACY_API_VERSION,
+      },
+      body: JSON.stringify(payload),
+    });
+  }
+
+  /**
+   * Updates an existing database properties or title (PATCH /v1/databases/{id}).
+   */
+  async updateDatabase(
+    databaseId: string,
+    payload: {
+      title?: Array<{ type: "text"; text: { content: string } }>;
+      properties?: Record<string, unknown>;
+      in_trash?: boolean;
+    }
+  ): Promise<NotionDatabaseResponse> {
+    const cleanId = databaseId.replace(/-/g, "");
+    const url = `${this.baseUrl}/databases/${cleanId}`;
+    return this.request<NotionDatabaseResponse>(url, {
+      method: "PATCH",
+      headers: {
+        "Notion-Version": NOTION_LEGACY_API_VERSION,
+      },
+      body: JSON.stringify(payload),
+    });
+  }
+
+  /**
+   * Searches pages and databases accessible to the integration (POST /v1/search).
+   */
+  async search(payload: {
+    query?: string;
+    filter?: { value: "page" | "database" | "data_source"; property: "object" };
+    sort?: { direction: "ascending" | "descending"; timestamp: "last_edited_time" };
+    start_cursor?: string;
+    page_size?: number;
+  } = {}): Promise<{
+    results: Array<any>;
+    has_more: boolean;
+    next_cursor: string | null;
+  }> {
+    const url = `${this.baseUrl}/search`;
+    return this.request(url, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  /**
    * Fetches a Notion Data Source by ID (API 2026-03-11).
    * Data sources define the property schemas and contain records.
    */
@@ -158,12 +239,20 @@ export class NotionApiClient {
       | { type: "database_id"; database_id: string }
       | { type: "page_id"; page_id: string };
     properties: Record<string, unknown>;
-    children?: NotionBlockObject[];
+    children?: NotionBlockObject[] | Array<Record<string, unknown>>;
   }): Promise<NotionPageResponse> {
     const url = `${this.baseUrl}/pages`;
+    const sanitizedPayload: Record<string, unknown> = {
+      ...payload,
+    };
+    if (Array.isArray(payload.children)) {
+      sanitizedPayload.children = payload.children.map((child: any) =>
+        typeof child === "object" && child !== null ? sanitizeBlockForNotionApi(child) : child
+      );
+    }
     return this.request<NotionPageResponse>(url, {
       method: "POST",
-      body: JSON.stringify(payload),
+      body: JSON.stringify(sanitizedPayload),
     });
   }
 
@@ -175,13 +264,21 @@ export class NotionApiClient {
     payload: {
       properties?: Record<string, unknown>;
       archived?: boolean;
+      in_trash?: boolean;
     }
   ): Promise<NotionPageResponse> {
     const cleanId = pageId.replace(/-/g, "");
     const url = `${this.baseUrl}/pages/${cleanId}`;
+    const bodyPayload: Record<string, unknown> = { ...payload };
+    if (this.apiVersion === "2026-03-11" && "archived" in bodyPayload) {
+      if (bodyPayload.in_trash === undefined) {
+        bodyPayload.in_trash = bodyPayload.archived;
+      }
+      delete bodyPayload.archived;
+    }
     return this.request<NotionPageResponse>(url, {
       method: "PATCH",
-      body: JSON.stringify(payload),
+      body: JSON.stringify(bodyPayload),
     });
   }
 
@@ -190,13 +287,16 @@ export class NotionApiClient {
    */
   async appendBlockChildren(
     blockId: string,
-    children: NotionBlockObject[]
+    children: NotionBlockObject[] | Array<Record<string, unknown>>
   ): Promise<NotionBlockChildrenResponse> {
     const cleanId = blockId.replace(/-/g, "");
     const url = `${this.baseUrl}/blocks/${cleanId}/children`;
+    const sanitizedChildren = children.map((child: any) =>
+      typeof child === "object" && child !== null ? sanitizeBlockForNotionApi(child) : child
+    );
     return this.request<NotionBlockChildrenResponse>(url, {
       method: "PATCH",
-      body: JSON.stringify({ children }),
+      body: JSON.stringify({ children: sanitizedChildren }),
     });
   }
 
@@ -293,7 +393,10 @@ export class NotionApiClient {
       if (err instanceof NotionApiError) {
         throw err;
       }
-      if (err instanceof Error && err.name === "AbortError") {
+      if (
+        (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) ||
+        controller.signal.aborted
+      ) {
         throw new NotionApiError(
           `Notion API request timed out after ${this.timeoutMs}ms`,
           408,

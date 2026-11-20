@@ -35,6 +35,8 @@ function normalizeDependency(declaringTaskId: string, dep: TaskDependency): Reco
     targetTaskId: dep.targetTaskId ? dep.targetTaskId.trim() : null,
     relationshipType: dep.relationshipType,
     resolutionStatus: dep.resolutionStatus,
+    provenance: dep.provenance ?? "EXPLICIT",
+    inferenceReason: dep.inferenceReason ? dep.inferenceReason.trim() : null,
     evidenceQuote: dep.evidenceQuote.trim(),
     isCycleParticipant: Boolean(dep.isCycleParticipant),
     executionEdge: edge

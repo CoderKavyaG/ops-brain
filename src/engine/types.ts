@@ -68,6 +68,7 @@ export interface ApprovalRequest {
   action: "APPROVE" | "REJECT";
   rejectionReason?: string;
   actorContext: UntrustedActorContext;
+  confirmedDependencyPageIds?: string[];
 }
 
 /**

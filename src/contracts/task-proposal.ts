@@ -111,6 +111,21 @@ export type DependencyResolutionStatus = z.infer<
 >;
 
 /**
+ * Provenance category of a dependency relationship.
+ *  - EXPLICIT: Directly extracted and verified from meeting transcript.
+ *  - INFERRED: Deterministically suggested by workflow rule; pending human confirmation.
+ *  - CONFIRMED: Previously inferred dependency explicitly confirmed by an authorized human.
+ */
+export const DependencyProvenanceTypeSchema = z.enum([
+  "EXPLICIT",
+  "INFERRED",
+  "CONFIRMED",
+]);
+export type DependencyProvenanceType = z.infer<
+  typeof DependencyProvenanceTypeSchema
+>;
+
+/**
  * Resolved directed dependency relationship on a task proposal.
  */
 export const TaskDependencySchema = z
@@ -119,6 +134,8 @@ export const TaskDependencySchema = z
     targetTaskId: z.string().nullable().default(null),
     relationshipType: DependencyRelationshipTypeSchema,
     resolutionStatus: DependencyResolutionStatusSchema.default("UNRESOLVED"),
+    provenance: DependencyProvenanceTypeSchema.optional(),
+    inferenceReason: z.string().nullable().optional(),
     evidenceQuote: z
       .string()
       .min(1, "Dependency evidence quote must not be empty"),
@@ -184,6 +201,11 @@ export function toCanonicalExecutionEdge(
   declaringTaskId: string,
   dependency: TaskDependency
 ): CanonicalExecutionEdge | null {
+  // Inferred dependencies are review suggestions only and MUST NOT become active execution edges
+  if (dependency.provenance === "INFERRED") {
+    return null;
+  }
+
   if (
     dependency.resolutionStatus !== "RESOLVED" ||
     !dependency.targetTaskId ||

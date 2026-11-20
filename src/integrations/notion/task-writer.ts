@@ -316,6 +316,118 @@ export class NotionTaskWriter {
       }
     }
 
+    // Phase 5: Second Pass - Notion Dependency Relations Write-Back
+    let relationsLinked = 0;
+    let relationsSkippedDuplicate = 0;
+    let relationsFailed = 0;
+
+    const depMapping = mapping.mappedFields.dependencies;
+    if (depMapping) {
+      const depPropName = depMapping.propertyName;
+      // Build lookup map from proposalId / externalId to Notion pageId
+      const proposalToPageMap = new Map<string, string>();
+      for (const res of proposalResults) {
+        if (res.pageId) {
+          proposalToPageMap.set(res.proposalId, res.pageId);
+          proposalToPageMap.set(`${meetingId}:${res.proposalId}`, res.pageId);
+        }
+      }
+      for (const [extId, reg] of this.localProposalRegistry.entries()) {
+        if (reg.pageId) {
+          proposalToPageMap.set(extId, reg.pageId);
+          const parts = extId.split(":");
+          if (parts.length > 1) {
+            proposalToPageMap.set(parts.slice(1).join(":"), reg.pageId);
+          }
+        }
+      }
+
+      for (const proposal of proposals) {
+        const sourcePageId =
+          proposalToPageMap.get(proposal.id) ||
+          proposalToPageMap.get(`${meetingId}:${proposal.id}`);
+        if (!sourcePageId) continue;
+
+        // Collect active dependencies (EXPLICIT or CONFIRMED, non-cyclic, resolved)
+        const activeDependencies = proposal.dependencies.relationships.filter(
+          (d) =>
+            d.resolutionStatus === "RESOLVED" &&
+            (d.provenance === "EXPLICIT" || d.provenance === "CONFIRMED") &&
+            !d.isCycleParticipant &&
+            Boolean(d.targetTaskId)
+        );
+
+        if (activeDependencies.length === 0) continue;
+
+        const targetPageIds: string[] = [];
+        for (const dep of activeDependencies) {
+          const targetTaskId = dep.targetTaskId!;
+          const targetPageId =
+            proposalToPageMap.get(targetTaskId) ||
+            proposalToPageMap.get(`${meetingId}:${targetTaskId}`);
+
+          if (targetPageId) {
+            targetPageIds.push(targetPageId);
+          } else {
+            batchDiagnostics.push({
+              level: "WARNING",
+              message: `Could not resolve target proposal ID "${targetTaskId}" to a Notion page ID for proposal "${proposal.id}". Relation omitted.`,
+            });
+          }
+        }
+
+        if (targetPageIds.length === 0) continue;
+
+        // Fetch current relations on the source page to ensure idempotency
+        try {
+          const currentPage = await this.client.getPage(sourcePageId);
+          const currentRelations: Array<{ id: string }> =
+            (currentPage.properties[depPropName] as any)?.relation || [];
+          const currentRelIds = new Set(
+            currentRelations.map((r) => r.id.replace(/-/g, "").toLowerCase())
+          );
+          const newRelIds = targetPageIds.map((id) => id.replace(/-/g, "").toLowerCase());
+
+          const isFullyPresent = newRelIds.every((id) => currentRelIds.has(id));
+          if (isFullyPresent) {
+            relationsSkippedDuplicate++;
+            batchDiagnostics.push({
+              level: "INFO",
+              message: `Dependencies relation for proposal "${proposal.id}" already up-to-date in Notion. Skipped duplicate relation write.`,
+            });
+            continue;
+          }
+
+          // Merge without duplicates
+          const mergedPageIds = Array.from(
+            new Set([...currentRelations.map((r) => r.id), ...targetPageIds])
+          );
+
+          await this.client.updatePage(sourcePageId, {
+            properties: {
+              [depPropName]: {
+                relation: mergedPageIds.map((id) => ({ id })),
+              },
+            },
+          });
+
+          relationsLinked++;
+          batchDiagnostics.push({
+            level: "INFO",
+            message: `Successfully linked Notion Dependencies relation for proposal "${proposal.id}" -> [${targetPageIds.join(", ")}].`,
+          });
+        } catch (relErr) {
+          relationsFailed++;
+          batchDiagnostics.push({
+            level: "ERROR",
+            message: `Failed to link Notion Dependencies relation for proposal "${proposal.id}": ${
+              relErr instanceof Error ? relErr.message : String(relErr)
+            }`,
+          });
+        }
+      }
+    }
+
     return {
       meetingId,
       dataSourceId,
@@ -326,6 +438,9 @@ export class NotionTaskWriter {
       skippedDuplicate: skippedCount,
       conflicts: conflictCount,
       failed: failedCount,
+      relationsLinked,
+      relationsSkippedDuplicate,
+      relationsFailed,
       proposals: proposalResults,
       diagnostics: batchDiagnostics,
     };

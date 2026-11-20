@@ -258,6 +258,7 @@ export interface TasksPropertyMappingConfig {
   dueDateField?: string;           // Candidate: "Due Date", "Due", "Deadline"
   projectField?: string;           // Candidate: "Project", "Projects"
   expectedProjectDataSourceId?: string; // Explicit verification of relation target data source
+  dependenciesField?: string;      // Candidate: "Dependencies", "Dependency", "Depends On", "Blocked By"
   executionStatusField?: string;   // Candidate: "Status", "Execution Status"
   reviewStatusField?: string;      // Candidate: "Review Status", "Ops Brain Status"
   sourceMeetingField?: string;     // Candidate: "Source Meeting", "Meeting"
@@ -275,6 +276,7 @@ export type ProposalFieldKey =
   | "assignee"
   | "dueDate"
   | "project"
+  | "dependencies"
   | "executionStatus"
   | "reviewStatus"
   | "sourceMeeting"
@@ -344,6 +346,9 @@ export interface TaskBatchWriteResult {
   skippedDuplicate: number;
   conflicts: number;
   failed: number;
+  relationsLinked?: number;
+  relationsSkippedDuplicate?: number;
+  relationsFailed?: number;
   proposals: ProposalWriteResult[];
   diagnostics: Array<{
     level: "INFO" | "WARNING" | "ERROR";

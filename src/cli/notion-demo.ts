@@ -379,7 +379,10 @@ Troubleshooting:
   console.log(`  • Proposals Updated:          ${batchWrite.updated}`);
   console.log(`  • Duplicates Skipped (Idem):  ${batchWrite.skippedDuplicate}`);
   console.log(`  • Human Conflicts Preserved:  ${batchWrite.conflicts}`);
-  console.log(`  • Failed Writes:              ${batchWrite.failed}\n`);
+  console.log(`  • Failed Writes:              ${batchWrite.failed}`);
+  console.log(`  • Notion Relations Linked:    ${batchWrite.relationsLinked ?? 0}`);
+  console.log(`  • Relations Skipped (Idem):   ${batchWrite.relationsSkippedDuplicate ?? 0}`);
+  console.log(`  • Failed Relation Writes:     ${batchWrite.relationsFailed ?? 0}\n`);
 
   console.log("Proposal Pages in Notion:");
   batchWrite.proposals.forEach((p) => {

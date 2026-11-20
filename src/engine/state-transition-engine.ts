@@ -31,10 +31,10 @@ function extractNumber(prop: any): number | null {
 }
 
 function extractStatusName(prop: any): string | null {
-  if (prop?.type === "status" && prop.status?.name) {
+  if (prop?.status?.name) {
     return String(prop.status.name).trim();
   }
-  if (prop?.type === "select" && prop.select?.name) {
+  if (prop?.select?.name) {
     return String(prop.select.name).trim();
   }
   return null;
@@ -364,6 +364,31 @@ export class StateTransitionEngine {
       } else {
         updatePayload[execStatusProp.propertyName] = { status: { name: "Not Started" } };
       }
+    }
+
+    // When approving, link confirmed dependencies if specified
+    const depProp = this.schemaMapping?.mappedFields?.dependencies;
+    if (
+      request.action === "APPROVE" &&
+      request.confirmedDependencyPageIds &&
+      request.confirmedDependencyPageIds.length > 0 &&
+      depProp
+    ) {
+      const currentRelations: Array<{ id: string }> =
+        (liveProps[depProp.propertyName] as any)?.relation || [];
+      const mergedIds = Array.from(
+        new Set([
+          ...currentRelations.map((r) => r.id),
+          ...request.confirmedDependencyPageIds,
+        ])
+      );
+      updatePayload[depProp.propertyName] = {
+        relation: mergedIds.map((id) => ({ id })),
+      };
+      diagnostics.push({
+        level: "INFO",
+        message: `Authorized reviewer confirmed dependencies. Linking relation -> [${request.confirmedDependencyPageIds.join(", ")}].`,
+      });
     }
 
     // Record review metadata on page if schema properties exist

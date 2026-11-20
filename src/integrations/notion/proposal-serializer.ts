@@ -299,6 +299,10 @@ export class NotionProposalSerializer {
     if (proposal.isConditional) {
       calloutText += "\n⚠️ CONDITIONAL COMMITMENT: This task was identified as contingent upon an external event or approval.";
     }
+    const hasInferredDeps = proposal.dependencies.relationships.some((d) => d.provenance === "INFERRED");
+    if (hasInferredDeps) {
+      calloutText += "\n💡 INFERRED DEPENDENCY SUGGESTION: Contains suggested workflow dependencies that require human confirmation before becoming active execution constraints.";
+    }
     if (proposal.clarificationReasons.length > 0) {
       calloutText += `\n\nClarification Required:\n• ${proposal.clarificationReasons.join("\n• ")}`;
     }
@@ -429,7 +433,17 @@ export class NotionProposalSerializer {
 
       for (let i = 0; i < proposal.dependencies.relationships.length; i++) {
         const dep = proposal.dependencies.relationships[i];
-        const depText = `• [${dep.relationshipType}] Target: ${dep.targetTaskId ?? dep.rawReference} (Status: ${dep.resolutionStatus}) - Evidence: "${dep.evidenceQuote}"`;
+        const target = dep.targetTaskId ?? dep.rawReference;
+        let depText = "";
+
+        if (dep.provenance === "INFERRED") {
+          depText = `• 💡 [INFERRED DEPENDENCY SUGGESTION] Suggested Prerequisite: ${target} (Status: Pending Human Confirmation — NOT an active execution constraint)\n  - Inference Reason: ${dep.inferenceReason || "Workflow lifecycle dependency"}\n  - Confirmation: Can be accepted during proposal approval to activate execution ordering.`;
+        } else if (dep.provenance === "CONFIRMED") {
+          depText = `• [HUMAN-CONFIRMED DEPENDENCY] Target: ${target} - Relationship: ${dep.relationshipType} (Active execution constraint confirmed by reviewer)`;
+        } else {
+          depText = `• [EXPLICIT DEPENDENCY] Target: ${target} - Relationship: ${dep.relationshipType} (Active execution constraint) - Evidence: "${dep.evidenceQuote}"`;
+        }
+
         blocks.push({
           id: `p-dep-${i}`,
           type: "paragraph",

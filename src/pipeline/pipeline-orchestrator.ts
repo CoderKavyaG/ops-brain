@@ -13,6 +13,7 @@ import {
   type TaskReferenceTarget,
   type TaskDependencyDeclaration,
 } from "../graph/index.js";
+import { inferDeterministicDependencies } from "../graph/inference-engine.js";
 import { verifyEvidenceQuote } from "./evidence-verifier.js";
 import type {
   PipelineRunOptions,
@@ -242,6 +243,41 @@ export async function runMeetingPipeline(
     }
   }
 
+  // Stage 9.5: Deterministic Workflow Dependency Inference
+  // Computes non-execution review suggestions (e.g. artifact review requiring artifact creation)
+  const candidateInferenceTasks = intermediateTasks.map((t) => {
+    const existing = t.rawDependencies.map((dep) => {
+      const refRes = resolveTaskReference(
+        t.proposalId,
+        dep.taskReference,
+        dep.relationshipType,
+        dep.evidenceQuote,
+        graphTargets
+      );
+      return {
+        rawReference: dep.taskReference,
+        targetTaskId: refRes.targetTaskId,
+        relationshipType: dep.relationshipType,
+        resolutionStatus: refRes.resolutionStatus,
+        provenance: "EXPLICIT" as const,
+        inferenceReason: null,
+        evidenceQuote: dep.evidenceQuote,
+        isCycleParticipant: false,
+      };
+    });
+    return {
+      proposalId: t.proposalId,
+      title: t.title,
+      description: t.description,
+      evidenceQuote: t.evidenceQuote,
+      rawDueDate: t.rawDueDate,
+      resolvedDate: t.resolvedDate.resolvedDate,
+      existingDependencies: existing,
+    };
+  });
+
+  const allInferredDependencies = inferDeterministicDependencies(candidateInferenceTasks);
+
   // Stage 10: Produce Final Task Proposals
   const finalProposals: TaskProposal[] = intermediateTasks.map((t) => {
     const ambiguityFlags: string[] = [];
@@ -347,10 +383,29 @@ export async function runMeetingPipeline(
         targetTaskId: refRes.targetTaskId,
         relationshipType: dep.relationshipType,
         resolutionStatus: refRes.resolutionStatus,
+        provenance: "EXPLICIT" as const,
+        inferenceReason: null,
         evidenceQuote: dep.evidenceQuote,
         isCycleParticipant: isCyclePart,
       };
     });
+
+    // Append non-execution inferred dependency suggestions for this task
+    const inferredForThisTask = allInferredDependencies.filter(
+      (inf) => inf.declaringTaskId === t.proposalId
+    );
+    for (const inf of inferredForThisTask) {
+      resolvedDeps.push({
+        rawReference: inf.rawReference,
+        targetTaskId: inf.targetTaskId,
+        relationshipType: inf.relationshipType,
+        resolutionStatus: inf.resolutionStatus,
+        provenance: "INFERRED" as const,
+        inferenceReason: inf.inferenceReason,
+        evidenceQuote: inf.evidenceQuote,
+        isCycleParticipant: false,
+      });
+    }
 
     const isTaskInCycle = graphResult.cycleTaskIds.includes(t.proposalId);
     if (isTaskInCycle) {
