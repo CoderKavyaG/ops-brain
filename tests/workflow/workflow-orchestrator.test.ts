@@ -2,7 +2,7 @@ import { describe, it, expect, vi } from "vitest";
 import { NotionApiClient, NotionApiError } from "../../src/integrations/notion/client.js";
 import { MockExtractionAdapter } from "../../src/pipeline/mock-adapter.js";
 import { OpsBrainWorkflowOrchestrator } from "../../src/workflow/orchestrator.js";
-import { MockNotificationAdapter } from "../../src/notifications/notification-service.js";
+import { MockNotificationAdapter, SlackNotificationAdapter } from "../../src/notifications/notification-service.js";
 import type { RawExtractionResult } from "../../src/contracts/index.js";
 import {
   luminaTeamDirectory,
@@ -558,5 +558,301 @@ describe("OpsBrainWorkflowOrchestrator (Milestone 7.4)", () => {
     expect(result.status).toBe("COMPLETED");
     expect(result.notifications?.dispatchedCount).toBe(0);
     expect(result.notifications?.results[0].success).toBe(false);
+  });
+
+  it("13. (Milestone 7.4.1) verifies no notification is dispatched after approval alone without activation", async () => {
+    const mockClient = new NotionApiClient({
+      apiKey: "secret_test_token",
+      fetchFn: vi.fn(async () => new Response(JSON.stringify(createSampleTaskPage({ status: "Approved" })), { status: 200 })) as any,
+    });
+
+    const notifications = new MockNotificationAdapter();
+    const orchestrator = new OpsBrainWorkflowOrchestrator({
+      client: mockClient,
+      extractor: new MockExtractionAdapter(sampleLuminaExtractionResult),
+      teamDirectory: luminaTeamDirectory,
+      projectDirectory: luminaProjectDirectory,
+      authenticator,
+      notificationService: notifications,
+    });
+
+    const result = await orchestrator.runWorkflow({
+      directMeetingInput: sampleLuminaMeetingInput,
+      dryRun: true,
+      autoApproveForDemo: { actorId: "usr-maya", actorName: "Maya Patel" },
+      autoActivateForDemo: false, // Explicitly approval only
+      notifyActivated: true,
+    });
+
+    // Approval succeeded
+    expect(result.approval?.approvedCount).toBe(3);
+    // Activation was skipped
+    expect(result.activation?.attempted).toBe(false);
+    expect(result.activation?.activatedCount).toBe(0);
+    // Safety Invariant: ZERO notifications dispatched
+    expect(notifications.dispatched).toHaveLength(0);
+    expect(result.notifications?.dispatchedCount).toBe(0);
+    expect(result.events.some((e) => e.stage === "NOTIFICATION" && e.status === "SKIPPED")).toBe(true);
+  });
+
+  it("14. (Milestone 7.4.1) ensures failed activation results in zero notifications", async () => {
+    let patchCalls = 0;
+    const mockClient = new NotionApiClient({
+      apiKey: "secret_test_token",
+      fetchFn: vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+        if (init?.method === "PATCH") {
+          patchCalls++;
+          // First 3 calls approve the task; subsequent calls (activation) fail
+          if (patchCalls > 3) {
+            return new Response(JSON.stringify({ object: "error", status: 500, message: "Notion service error during activation" }), { status: 500 });
+          }
+          return new Response(JSON.stringify(createSampleTaskPage({ status: "Approved", execStatus: "Not Started" })), { status: 200 });
+        }
+        return new Response(
+          JSON.stringify(createSampleTaskPage({ status: patchCalls > 0 ? "Approved" : "Ready for Approval", execStatus: "Not Started" })),
+          { status: 200 }
+        );
+      }) as any,
+    });
+
+    const notifications = new MockNotificationAdapter();
+    const orchestrator = new OpsBrainWorkflowOrchestrator({
+      client: mockClient,
+      extractor: new MockExtractionAdapter(sampleLuminaExtractionResult),
+      teamDirectory: luminaTeamDirectory,
+      projectDirectory: luminaProjectDirectory,
+      authenticator,
+      notificationService: notifications,
+    });
+
+    const result = await orchestrator.runWorkflow({
+      directMeetingInput: sampleLuminaMeetingInput,
+      dryRun: true,
+      autoApproveForDemo: { actorId: "usr-maya", actorName: "Maya Patel" },
+      autoActivateForDemo: true,
+      notifyActivated: true,
+    });
+
+    // Approval passed
+    expect(result.approval?.approvedCount).toBe(3);
+    // Activation failed
+    expect(result.activation?.activatedCount).toBe(0);
+    // Invariant: Notifications MUST NOT be dispatched if activation fails
+    expect(notifications.dispatched).toHaveLength(0);
+    expect(result.notifications?.dispatchedCount).toBe(0);
+  });
+
+  it("15. (Milestone 7.4.1) suppresses duplicate notifications on repeated workflow or activation retries", async () => {
+    const pageStateMap = new Map<string, { reviewStatus: string; execStatus: string }>();
+    const mockClient = new NotionApiClient({
+      apiKey: "secret_test_token",
+      fetchFn: vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+        const urlStr = url.toString();
+        const pageIdMatch = urlStr.match(/pages\/([^/?]+)/);
+        const pageId = pageIdMatch ? pageIdMatch[1] : "default-page";
+        if (!pageStateMap.has(pageId)) {
+          pageStateMap.set(pageId, { reviewStatus: "Ready for Approval", execStatus: "Not Started" });
+        }
+        const state = pageStateMap.get(pageId)!;
+
+        if (init?.method === "PATCH") {
+          const body = init.body ? JSON.parse(init.body.toString()) : {};
+          if (body.properties?.["Review Status"]?.status?.name) {
+            state.reviewStatus = body.properties["Review Status"].status.name;
+          }
+          if (body.properties?.["Execution Status"]?.status?.name) {
+            state.execStatus = body.properties["Execution Status"].status.name;
+          }
+        }
+
+        return new Response(
+          JSON.stringify(createSampleTaskPage({
+            status: state.reviewStatus,
+            execStatus: state.execStatus,
+          })),
+          { status: 200 }
+        );
+      }) as any,
+    });
+
+    const notifications = new MockNotificationAdapter();
+    const orchestrator = new OpsBrainWorkflowOrchestrator({
+      client: mockClient,
+      extractor: new MockExtractionAdapter(sampleLuminaExtractionResult),
+      teamDirectory: luminaTeamDirectory,
+      projectDirectory: luminaProjectDirectory,
+      authenticator,
+      notificationService: notifications,
+    });
+
+    // Run 1: initial run activates and delivers notifications
+    const result1 = await orchestrator.runWorkflow({
+      directMeetingInput: sampleLuminaMeetingInput,
+      dryRun: true,
+      autoApproveForDemo: { actorId: "usr-maya", actorName: "Maya Patel" },
+      autoActivateForDemo: true,
+      notifyActivated: true,
+    });
+
+    expect(result1.activation?.activatedCount).toBe(3);
+    expect(notifications.dispatched).toHaveLength(3);
+    expect(orchestrator.getDispatchedNotificationKeys()).toHaveLength(3);
+
+    // Run 2: repeated workflow re-execution with identical input
+    const result2 = await orchestrator.runWorkflow({
+      directMeetingInput: sampleLuminaMeetingInput,
+      dryRun: true,
+      autoApproveForDemo: { actorId: "usr-maya", actorName: "Maya Patel" },
+      autoActivateForDemo: true,
+      notifyActivated: true,
+    });
+
+    // Deduplication Invariant: dispatched notifications must remain 3 (no new duplicate deliveries!)
+    expect(notifications.dispatched).toHaveLength(3);
+    expect(result2.notifications?.dispatchedCount).toBe(0);
+    expect(result2.diagnostics.some((d) => d.message.includes("Duplicate notification suppressed"))).toBe(true);
+  });
+
+  it("16. (Milestone 7.4.1) suppresses notification for tasks with unassigned or ambiguous owners even if activated", async () => {
+    const mockClient = new NotionApiClient({
+      apiKey: "secret_test_token",
+      fetchFn: vi.fn(async () => new Response(JSON.stringify(createSampleTaskPage({ status: "Approved", execStatus: "In Progress" })), { status: 200 })) as any,
+    });
+
+    const notifications = new MockNotificationAdapter();
+    const orchestrator = new OpsBrainWorkflowOrchestrator({
+      client: mockClient,
+      extractor: new MockExtractionAdapter(sampleLuminaExtractionResult),
+      teamDirectory: luminaTeamDirectory,
+      projectDirectory: luminaProjectDirectory,
+      authenticator,
+      notificationService: notifications,
+    });
+
+    const result = await orchestrator.runWorkflow({
+      directMeetingInput: sampleLuminaMeetingInput,
+      dryRun: true,
+      autoApproveForDemo: { actorId: "usr-maya", actorName: "Maya Patel" },
+      autoActivateForDemo: true,
+      notifyActivated: true,
+    });
+
+    // Tasks 4 (Marketing - ambiguous) and 5 (conditional) were NOT in readyForApproval
+    const unassignedOrAmbiguous = result.extraction.proposals.filter((p) => p.owner.status !== "RESOLVED");
+    expect(unassignedOrAmbiguous.length).toBeGreaterThan(0);
+
+    for (const unassigned of unassignedOrAmbiguous) {
+      expect(notifications.dispatched.some((n) => n.taskId === unassigned.id)).toBe(false);
+    }
+  });
+
+  it("17. (Milestone 7.4.1) aborts notification if live Notion task state is rejected prior to dispatch", async () => {
+    let patchCount = 0;
+    const pageStateMap = new Map<string, { reviewStatus: string; execStatus: string }>();
+
+    const mockClient = new NotionApiClient({
+      apiKey: "secret_test_token",
+      fetchFn: vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+        const urlStr = url.toString();
+        if (urlStr.includes("/databases/")) {
+          return new Response(JSON.stringify({ id: "db-tasks-101", data_sources: [{ id: "ds-tasks-101" }] }), { status: 200 });
+        }
+        if (urlStr.includes("/data_sources/")) {
+          if (urlStr.endsWith("/query")) {
+            return new Response(JSON.stringify({ results: [], has_more: false }), { status: 200 });
+          }
+          return new Response(
+            JSON.stringify({
+              id: "ds-tasks-101",
+              properties: {
+                "Task Name": { type: "title" },
+                "Review Status": { type: "status", status: { options: [{ name: "Ready for Approval" }, { name: "Approved" }, { name: "Rejected" }] } },
+                "Execution Status": { type: "status", status: { options: [{ name: "Not Started" }, { name: "In Progress" }] } },
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        if (init?.method === "POST" && urlStr.includes("/pages")) {
+          return new Response(JSON.stringify({ id: `page-${Math.random().toString(36).slice(2, 6)}`, properties: {} }), { status: 200 });
+        }
+
+        const pageIdMatch = urlStr.match(/pages\/([^/?]+)/);
+        const pageId = pageIdMatch ? pageIdMatch[1] : "default-page";
+        if (!pageStateMap.has(pageId)) {
+          pageStateMap.set(pageId, { reviewStatus: "Ready for Approval", execStatus: "Not Started" });
+        }
+        const state = pageStateMap.get(pageId)!;
+
+        if (init?.method === "PATCH") {
+          patchCount++;
+          const body = init.body ? JSON.parse(init.body.toString()) : {};
+          if (body.properties?.["Review Status"]?.status?.name) {
+            state.reviewStatus = body.properties["Review Status"].status.name;
+          }
+          if (body.properties?.["Execution Status"]?.status?.name) {
+            state.execStatus = body.properties["Execution Status"].status.name;
+          }
+        }
+
+        // When all 3 tasks have been approved (3 patches) and activated (3 patches), simulate human rejecting before notifications
+        const isPostActivationCheck = patchCount >= 6 && init?.method !== "PATCH";
+        const currentReviewStatus = isPostActivationCheck ? "Rejected" : state.reviewStatus;
+
+        return new Response(
+          JSON.stringify(createSampleTaskPage({
+            status: currentReviewStatus,
+            execStatus: state.execStatus,
+          })),
+          { status: 200 }
+        );
+      }) as any,
+    });
+
+    const notifications = new MockNotificationAdapter();
+    const orchestrator = new OpsBrainWorkflowOrchestrator({
+      client: mockClient,
+      extractor: new MockExtractionAdapter(sampleLuminaExtractionResult),
+      teamDirectory: luminaTeamDirectory,
+      projectDirectory: luminaProjectDirectory,
+      authenticator,
+      notificationService: notifications,
+    });
+
+    const result = await orchestrator.runWorkflow({
+      directMeetingInput: sampleLuminaMeetingInput,
+      tasksDatabaseId: "db-tasks-101",
+      dryRun: false, // Live verification path
+      autoApproveForDemo: { actorId: "usr-maya", actorName: "Maya Patel" },
+      autoActivateForDemo: true,
+      notifyActivated: true,
+    });
+
+    // Notifications must be suppressed because live Notion review status became Rejected prior to dispatch
+    expect(notifications.dispatched).toHaveLength(0);
+    expect(result.diagnostics.some((d) => d.message.includes("Safety invariant check failed"))).toBe(true);
+  });
+
+  it("18. (Milestone 7.4.1) handles task without resolvable assignee or Slack user ID safely without throwing", async () => {
+    const slackAdapter = new SlackNotificationAdapter({ isEnabled: false });
+
+    // Payload with null assignedTeammateId
+    const res = await slackAdapter.sendTaskNotification({
+      taskId: "task-test",
+      title: "Unassigned task",
+      assignedTeammateId: null,
+      assignedTeammateName: null,
+      dueDate: null,
+      projectId: null,
+      evidenceQuote: "quote",
+      reasonCreated: "reason",
+      notionPageUrl: "https://notion.so/test",
+      proposalVersion: 1,
+      meetingId: "meet-1",
+    });
+
+    expect(res.success).toBe(false);
+    expect(res.error).toContain("UNRESOLVED_ASSIGNEE");
+    expect(res.statusMessage).toContain("lacks a resolved assignee ID");
   });
 });

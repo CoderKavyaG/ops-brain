@@ -34,6 +34,16 @@ import type {
   NotionIngestionResult,
 } from "../integrations/notion/types.js";
 
+function extractStatusName(prop: any): string | null {
+  if (prop?.type === "status" && prop.status?.name) {
+    return String(prop.status.name).trim();
+  }
+  if (prop?.type === "select" && prop.select?.name) {
+    return String(prop.select.name).trim();
+  }
+  return null;
+}
+
 export interface WorkflowOrchestratorOptions {
   client: NotionApiClient;
   extractor: IExtractionAdapter;
@@ -74,6 +84,18 @@ export class OpsBrainWorkflowOrchestrator {
 
   // Ingestion cache to prevent unnecessary reprocessing of identical meeting content
   private readonly processedMeetingCache = new Map<string, { contentHash: string; version: number; lastProcessedAt: string }>();
+
+  // Deduplication registry for task notifications to guarantee at-most-once delivery per activation version
+  // Key format: `${meetingId}:${proposalId}:v${version}:ACTIVE`
+  private readonly dispatchedNotificationRegistry = new Set<string>();
+
+  getDispatchedNotificationKeys(): readonly string[] {
+    return Array.from(this.dispatchedNotificationRegistry);
+  }
+
+  clearNotificationRegistry(): void {
+    this.dispatchedNotificationRegistry.clear();
+  }
 
   constructor(options: WorkflowOrchestratorOptions) {
     this.client = options.client;
@@ -509,52 +531,146 @@ export class OpsBrainWorkflowOrchestrator {
       };
     }
 
-    // Stage 6: Notification Dispatch (Strictly for Activated Tasks)
+    // Stage 6: Notification Dispatch (Strictly for Activated Tasks with Verified Assignees)
     let notificationResult: WorkflowRunResult["notifications"];
     const shouldNotify = input.notifyActivated !== false && activatedProposals.length > 0;
 
     if (shouldNotify) {
-      recordEvent("NOTIFICATION", "STARTED", `Dispatching notifications for ${activatedProposals.length} activated tasks`);
-      const notificationPayloads: TaskNotificationPayload[] = activatedProposals.map((p) => {
+      recordEvent("NOTIFICATION", "STARTED", `Evaluating notifications for ${activatedProposals.length} activated tasks`);
+      const eligibleProposals: TaskProposal[] = [];
+
+      for (const p of activatedProposals) {
+        // Safety Invariant 1: Task must have an explicit, resolved assignee (no unassigned / ambiguous tasks)
+        if (p.owner.status !== "RESOLVED" || !p.owner.resolvedMemberId) {
+          diagnostics.push({
+            stage: "NOTIFICATION",
+            level: "WARNING",
+            message: `Task ${p.id} ("${p.title}") has unassigned or ambiguous owner (${p.owner.status}). Notification suppressed to prevent unassigned dispatch.`,
+          });
+          continue;
+        }
+
+        // Safety Invariant 2: Activation transition result must confirm success and ACTIVE state
+        const actResult = activationResult?.results.find((r) => r.proposalId === p.id);
+        if (!actResult || !actResult.success || actResult.newState !== "ACTIVE") {
+          diagnostics.push({
+            stage: "NOTIFICATION",
+            level: "ERROR",
+            message: `Task ${p.id} did not complete successful activation (state: ${actResult?.newState ?? "UNACTIVATED"}). Notification aborted.`,
+          });
+          continue;
+        }
+
         const pageId = proposalPageMap.get(p.id) ?? `page-${p.id.toLowerCase()}`;
-        const cleanPageId = pageId.replace(/-/g, "");
-        const notionPageUrl = `https://www.notion.so/${cleanPageId}`;
 
-        const assignedMember = p.owner.resolvedMemberId
-          ? this.teamDirectory.find((m) => m.id === p.owner.resolvedMemberId)
-          : undefined;
+        // Safety Invariant 3: Live Notion page state verification (when page exists and not pure dry run)
+        if (!input.dryRun && !input.simulationMode && pageId && !pageId.startsWith("sim-")) {
+          try {
+            const livePage = await this.client.getPage(pageId);
+            const liveProps = livePage.properties ?? {};
+            const revStatus = extractStatusName(liveProps["Review Status"]) ?? "";
+            const execStatus = extractStatusName(liveProps["Execution Status"]) ?? "";
 
-        const projectEntry = p.project.resolvedProjectId
-          ? this.projectDirectory.find((proj) => proj.id === p.project.resolvedProjectId)
-          : undefined;
+            if (revStatus.toLowerCase() !== "approved") {
+              diagnostics.push({
+                stage: "NOTIFICATION",
+                level: "ERROR",
+                message: `Safety invariant check failed for task ${p.id}: Live Notion Review Status is '${revStatus}', expected 'Approved'. Notification aborted.`,
+              });
+              continue;
+            }
 
-        return {
-          taskId: p.id,
-          title: p.title,
-          assignedTeammateId: p.owner.resolvedMemberId,
-          assignedTeammateName: assignedMember?.name ?? p.owner.rawMention,
-          dueDate: p.dueDate.resolvedDate,
-          projectId: p.project.resolvedProjectId,
-          projectName: projectEntry?.name ?? p.project.rawMention,
-          evidenceQuote: p.evidence.sourceQuote,
-          reasonCreated: `Approved task extracted from meeting "${meetingTitle}"`,
-          notionPageUrl,
-          proposalVersion: sourceVersion,
-          meetingId: meetingInput.id,
-          meetingTitle,
+            if (!execStatus.toLowerCase().includes("in progress") && execStatus.toLowerCase() !== "active") {
+              diagnostics.push({
+                stage: "NOTIFICATION",
+                level: "ERROR",
+                message: `Safety invariant check failed for task ${p.id}: Live Notion Execution Status is '${execStatus}', expected 'In Progress'. Notification aborted.`,
+              });
+              continue;
+            }
+          } catch (verErr) {
+            diagnostics.push({
+              stage: "NOTIFICATION",
+              level: "ERROR",
+              message: `Failed to verify live Notion page ${pageId} prior to notification: ${verErr instanceof Error ? verErr.message : String(verErr)}`,
+            });
+            continue;
+          }
+        }
+
+        // Safety Invariant 4: Deduplication registry check (at-least-once with deduplication)
+        const deduplicationKey = `${meetingInput.id}:${p.id}:v${sourceVersion}:ACTIVE`;
+        if (this.dispatchedNotificationRegistry.has(deduplicationKey)) {
+          diagnostics.push({
+            stage: "NOTIFICATION",
+            level: "INFO",
+            message: `Notification for task ${p.id} (v${sourceVersion}) was already delivered in a prior run. Duplicate notification suppressed.`,
+          });
+          continue;
+        }
+
+        eligibleProposals.push(p);
+      }
+
+      if (eligibleProposals.length === 0) {
+        recordEvent("NOTIFICATION", "SKIPPED", "No eligible activated tasks with resolved assignees or all were already notified");
+        notificationResult = {
+          attempted: false,
+          dispatchedCount: 0,
+          results: [],
         };
-      });
+      } else {
+        const notificationPayloads: TaskNotificationPayload[] = eligibleProposals.map((p) => {
+          const pageId = proposalPageMap.get(p.id) ?? `page-${p.id.toLowerCase()}`;
+          const cleanPageId = pageId.replace(/-/g, "");
+          const notionPageUrl = `https://www.notion.so/${cleanPageId}`;
 
-      const dispatchedResults = await this.notificationService.sendBatchNotifications(notificationPayloads);
-      const successfulCount = dispatchedResults.filter((r) => r.success).length;
+          const assignedMember = p.owner.resolvedMemberId
+            ? this.teamDirectory.find((m) => m.id === p.owner.resolvedMemberId)
+            : undefined;
 
-      notificationResult = {
-        attempted: true,
-        dispatchedCount: successfulCount,
-        results: dispatchedResults,
-      };
+          const projectEntry = p.project.resolvedProjectId
+            ? this.projectDirectory.find((proj) => proj.id === p.project.resolvedProjectId)
+            : undefined;
 
-      recordEvent("NOTIFICATION", "COMPLETED", `Dispatched ${successfulCount} task notifications to assigned teammates`);
+          return {
+            taskId: p.id,
+            title: p.title,
+            assignedTeammateId: p.owner.resolvedMemberId,
+            assignedTeammateName: assignedMember?.name ?? p.owner.rawMention,
+            dueDate: p.dueDate.resolvedDate,
+            projectId: p.project.resolvedProjectId,
+            projectName: projectEntry?.name ?? p.project.rawMention,
+            evidenceQuote: p.evidence.sourceQuote,
+            reasonCreated: `Approved task extracted from meeting "${meetingTitle}"`,
+            notionPageUrl,
+            proposalVersion: sourceVersion,
+            meetingId: meetingInput.id,
+            meetingTitle,
+          };
+        });
+
+        const dispatchedResults = await this.notificationService.sendBatchNotifications(notificationPayloads);
+        const successfulCount = dispatchedResults.filter((r) => r.success).length;
+
+        // Record successfully delivered notifications into deduplication registry
+        for (let i = 0; i < notificationPayloads.length; i++) {
+          const payload = notificationPayloads[i];
+          const res = dispatchedResults[i];
+          if (res && res.success) {
+            const key = `${payload.meetingId}:${payload.taskId}:v${payload.proposalVersion}:ACTIVE`;
+            this.dispatchedNotificationRegistry.add(key);
+          }
+        }
+
+        notificationResult = {
+          attempted: true,
+          dispatchedCount: successfulCount,
+          results: dispatchedResults,
+        };
+
+        recordEvent("NOTIFICATION", "COMPLETED", `Dispatched ${successfulCount} task notifications to assigned teammates`);
+      }
     } else {
       recordEvent("NOTIFICATION", "SKIPPED", "No tasks activated; notification suppressed for unapproved/pending proposals");
       notificationResult = {

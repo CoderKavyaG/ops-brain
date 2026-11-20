@@ -14,9 +14,21 @@ export class ConsoleNotificationAdapter implements NotificationService {
 
   async sendTaskNotification(payload: TaskNotificationPayload): Promise<NotificationResult> {
     const deliveredAt = new Date().toISOString();
+
+    if (!payload.assignedTeammateId) {
+      return {
+        success: false,
+        channel: "CONSOLE",
+        recipient: payload.assignedTeammateName ?? "Unassigned",
+        deliveredAt,
+        statusMessage: "Task lacks a resolved assignee ID; console notification suppressed.",
+        error: "UNRESOLVED_ASSIGNEE",
+      };
+    }
+
     this.sentNotifications.push(payload);
 
-    const recipient = payload.assignedTeammateName ?? payload.assignedTeammateId ?? "Unassigned Teammate";
+    const recipient = payload.assignedTeammateName ?? payload.assignedTeammateId;
     const projectDisplay = payload.projectName ?? payload.projectId ?? "None";
     const dateDisplay = payload.dueDate ?? "No deadline set";
 
@@ -74,7 +86,19 @@ export class SlackNotificationAdapter implements NotificationService {
 
   async sendTaskNotification(payload: TaskNotificationPayload): Promise<NotificationResult> {
     const deliveredAt = new Date().toISOString();
-    const recipient = payload.assignedTeammateName ?? payload.assignedTeammateId ?? "teammate";
+
+    if (!payload.assignedTeammateId) {
+      return {
+        success: false,
+        channel: "SLACK",
+        recipient: payload.assignedTeammateName ?? "Unassigned",
+        deliveredAt,
+        statusMessage: "Task lacks a resolved assignee ID; cannot resolve Slack recipient.",
+        error: "UNRESOLVED_ASSIGNEE: Missing teammate ID for Slack recipient mapping.",
+      };
+    }
+
+    const recipient = payload.assignedTeammateName ?? payload.assignedTeammateId;
 
     if (!this.config.isEnabled || !this.config.botToken) {
       return {
@@ -115,7 +139,19 @@ export class MockNotificationAdapter implements NotificationService {
 
   async sendTaskNotification(payload: TaskNotificationPayload): Promise<NotificationResult> {
     const deliveredAt = new Date().toISOString();
-    const recipient = payload.assignedTeammateName ?? payload.assignedTeammateId ?? "test-recipient";
+
+    if (!payload.assignedTeammateId) {
+      return {
+        success: false,
+        channel: "MOCK",
+        recipient: payload.assignedTeammateName ?? "Unassigned",
+        deliveredAt,
+        statusMessage: "Mock notification suppressed: task lacks a resolved assignee ID",
+        error: "UNRESOLVED_ASSIGNEE",
+      };
+    }
+
+    const recipient = payload.assignedTeammateName ?? payload.assignedTeammateId;
 
     if (this.shouldFail) {
       return {

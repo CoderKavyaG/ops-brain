@@ -97,8 +97,9 @@ async function runDemo() {
   });
 
   const authenticator = new DemoActorAuthenticator();
+  const deliveredNotificationCards: string[] = [];
   const notificationAdapter = new ConsoleNotificationAdapter((msg) => {
-    console.log(msg);
+    deliveredNotificationCards.push(msg);
   });
 
   const orchestrator = new OpsBrainWorkflowOrchestrator({
@@ -110,10 +111,6 @@ async function runDemo() {
     authenticator,
     notificationService: notificationAdapter,
   });
-
-  console.log("--------------------------------------------------------------------------------");
-  console.log(">> STAGE 1 & 2: INGESTION, EXTRACTION & ENTITY RESOLUTION");
-  console.log("--------------------------------------------------------------------------------");
 
   const result = await orchestrator.runWorkflow({
     directMeetingInput: sampleLuminaMeetingInput,
@@ -128,6 +125,9 @@ async function runDemo() {
     notifyActivated: true,
   });
 
+  console.log("--------------------------------------------------------------------------------");
+  console.log(">> STAGE 1 & 2: INGESTION, EXTRACTION & ENTITY RESOLUTION");
+  console.log("--------------------------------------------------------------------------------");
   console.log(`[ORCHESTRATOR] Workflow Run ID:   ${result.runId}`);
   console.log(`[ORCHESTRATOR] Overall Status:    ${result.status}`);
   console.log(`[ORCHESTRATOR] Meeting ID:        ${result.meetingId}`);
@@ -213,6 +213,13 @@ async function runDemo() {
     console.log(">> STAGE 7: NOTIFICATION DISPATCH (ACTIVATED TASKS ONLY)");
     console.log("--------------------------------------------------------------------------------");
     console.log(`Dispatched Notifications: ${result.notifications.dispatchedCount}`);
+    if (deliveredNotificationCards.length > 0) {
+      console.log();
+      deliveredNotificationCards.forEach((card) => {
+        console.log(card);
+        console.log();
+      });
+    }
     console.log("(Note: Unapproved and ambiguous proposals were safely suppressed from notification.)\n");
   }
 
