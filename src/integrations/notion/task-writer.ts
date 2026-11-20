@@ -507,6 +507,10 @@ export class NotionTaskWriter {
       message: string;
     }> = [];
 
+    if (serialized.diagnostics && serialized.diagnostics.length > 0) {
+      diagnostics.push(...serialized.diagnostics);
+    }
+
     // Idempotency check: Look for existing proposal page in Notion or local registry
     let existingPage: LocalProposalEntry | null = null;
     let actualPageProperties: Record<string, any> | null = null;
@@ -700,8 +704,14 @@ export class NotionTaskWriter {
 
       // Version Upgrade: Update existing page
       try {
+        const updateProperties = { ...serialized.properties };
+        // Ensure execution status on existing page is never overwritten during version upgrade
+        if (mapping.mappedFields.executionStatus) {
+          delete updateProperties[mapping.mappedFields.executionStatus.propertyName];
+        }
+
         await this.client.updatePage(existingPage.pageId, {
-          properties: serialized.properties,
+          properties: updateProperties,
         });
 
         this.localProposalRegistry.set(externalId, {

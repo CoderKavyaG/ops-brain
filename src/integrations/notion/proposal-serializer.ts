@@ -17,6 +17,8 @@ export interface SerializationOptions {
   resolveNotionUserId?: (memberId: string) => string | undefined;
   // Optional Project Page ID resolver (internal project ID -> Notion Project Page ID)
   resolveNotionProjectId?: (projectId: string) => string | undefined;
+  // Whether this serialization is for creating a new proposal page (defaults to true)
+  isCreation?: boolean;
 }
 
 export interface ManagedFieldsSnapshot {
@@ -40,6 +42,7 @@ export interface SerializedNotionProposal {
   managedFieldsHash: string;
   canonicalProposalHash: string;
   snapshot: ManagedFieldsSnapshot;
+  diagnostics?: Array<{ level: "INFO" | "WARNING" | "ERROR"; message: string }>;
 }
 
 /**
@@ -262,6 +265,67 @@ export class NotionProposalSerializer {
       }
     }
 
+    // 11. Execution Status (Initialized to "Not Started" only on proposal creation if mapped & supported)
+    const diagnostics: Array<{ level: "INFO" | "WARNING" | "ERROR"; message: string }> = [];
+    const isCreation = options.isCreation ?? true;
+    if (isCreation && mapping.mappedFields.executionStatus) {
+      const execPropConfig = mapping.mappedFields.executionStatus;
+      const propName = execPropConfig.propertyName;
+      const targetOptionName = "Not Started";
+
+      if (execPropConfig.propertyType === "select") {
+        const matchedOption = execPropConfig.options?.find(
+          (opt) => opt.toLowerCase() === targetOptionName.toLowerCase()
+        );
+        if (matchedOption) {
+          properties[propName] = { select: { name: matchedOption } };
+          diagnostics.push({
+            level: "INFO",
+            message: `Initialized Execution Status to '${matchedOption}' for proposal ${proposal.id}`,
+          });
+        } else if (!execPropConfig.options || execPropConfig.options.length === 0) {
+          // No options defined in reflection; fallback
+          properties[propName] = { select: { name: targetOptionName } };
+          diagnostics.push({
+            level: "INFO",
+            message: `Initialized Execution Status to '${targetOptionName}' for proposal ${proposal.id}`,
+          });
+        } else {
+          diagnostics.push({
+            level: "WARNING",
+            message: `Execution Status select property '${propName}' does not support option '${targetOptionName}'. Available options: [${execPropConfig.options.join(", ")}]. Field omitted during proposal initialization.`,
+          });
+        }
+      } else if (execPropConfig.propertyType === "status") {
+        const matchedOption = execPropConfig.options?.find(
+          (opt) => opt.toLowerCase() === targetOptionName.toLowerCase()
+        );
+        if (matchedOption) {
+          properties[propName] = { status: { name: matchedOption } };
+          diagnostics.push({
+            level: "INFO",
+            message: `Initialized Execution Status to '${matchedOption}' for proposal ${proposal.id}`,
+          });
+        } else if (!execPropConfig.options || execPropConfig.options.length === 0) {
+          properties[propName] = { status: { name: targetOptionName } };
+          diagnostics.push({
+            level: "INFO",
+            message: `Initialized Execution Status to '${targetOptionName}' for proposal ${proposal.id}`,
+          });
+        } else {
+          diagnostics.push({
+            level: "WARNING",
+            message: `Execution Status status property '${propName}' does not support option '${targetOptionName}'. Available options: [${execPropConfig.options.join(", ")}]. Field omitted during proposal initialization.`,
+          });
+        }
+      } else {
+        diagnostics.push({
+          level: "WARNING",
+          message: `Execution Status property '${propName}' has unsupported type '${execPropConfig.propertyType}' (expected 'select' or 'status'). Field omitted during proposal initialization.`,
+        });
+      }
+    }
+
     // Build human-readable review content blocks
     const children = this.buildPageContentBlocks(
       proposal,
@@ -278,6 +342,7 @@ export class NotionProposalSerializer {
       managedFieldsHash,
       canonicalProposalHash,
       snapshot,
+      diagnostics,
     };
   }
 

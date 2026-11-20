@@ -177,9 +177,8 @@ export class StateTransitionEngine {
     try {
       page = await this.client.getPage(request.pageId);
     } catch (pageErr) {
-      const errorMsg = `Failed to re-fetch live Notion page ${request.pageId}: ${
-        pageErr instanceof Error ? pageErr.message : String(pageErr)
-      }`;
+      const errorMsg = `Failed to re-fetch live Notion page ${request.pageId}: ${pageErr instanceof Error ? pageErr.message : String(pageErr)
+        }`;
       return this.recordFailure(
         eventId,
         timestamp,
@@ -475,9 +474,8 @@ export class StateTransitionEngine {
           );
         }
       } else {
-        const errorMsg = `Notion API failed to update page status: ${
-          err instanceof Error ? err.message : String(err)
-        }`;
+        const errorMsg = `Notion API failed to update page status: ${err instanceof Error ? err.message : String(err)
+          }`;
         return this.recordFailure(
           eventId,
           timestamp,
@@ -534,9 +532,8 @@ export class StateTransitionEngine {
     } catch (verifyErr) {
       diagnostics.push({
         level: "WARNING",
-        message: `Post-write verification check could not be completed: ${
-          verifyErr instanceof Error ? verifyErr.message : String(verifyErr)
-        }`,
+        message: `Post-write verification check could not be completed: ${verifyErr instanceof Error ? verifyErr.message : String(verifyErr)
+          }`,
       });
     }
 
@@ -709,9 +706,8 @@ export class StateTransitionEngine {
     try {
       page = await this.client.getPage(request.pageId);
     } catch (pageErr) {
-      const errorMsg = `Failed to re-fetch live Notion page ${request.pageId}: ${
-        pageErr instanceof Error ? pageErr.message : String(pageErr)
-      }`;
+      const errorMsg = `Failed to re-fetch live Notion page ${request.pageId}: ${pageErr instanceof Error ? pageErr.message : String(pageErr)
+        }`;
       return this.recordFailure(
         eventId,
         timestamp,
@@ -839,9 +835,8 @@ export class StateTransitionEngine {
         properties: updatePayload,
       });
     } catch (err: unknown) {
-      const errorMsg = `Failed to transition execution status in Notion: ${
-        err instanceof Error ? err.message : String(err)
-      }`;
+      const errorMsg = `Failed to transition execution status in Notion: ${err instanceof Error ? err.message : String(err)
+        }`;
       return this.recordFailure(
         eventId,
         timestamp,
@@ -897,9 +892,8 @@ export class StateTransitionEngine {
     } catch (verifyErr) {
       diagnostics.push({
         level: "WARNING",
-        message: `Post-activation verification check could not be completed: ${
-          verifyErr instanceof Error ? verifyErr.message : String(verifyErr)
-        }`,
+        message: `Post-activation verification check could not be completed: ${verifyErr instanceof Error ? verifyErr.message : String(verifyErr)
+          }`,
       });
     }
 

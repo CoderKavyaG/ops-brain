@@ -21,8 +21,8 @@ export interface InferredDependencyResult {
   evidenceQuote: string;
 }
 
-const REVIEW_ACTIONS = /\b(review|approve|approval|sign\s*off|signoff|verify|verification|qa|test|critique|check)\b/i;
-const CREATION_ACTIONS = /\b(prepare|draft|write|create|author|produce|build|generate|design|compose|setup|set\s*up)\b/i;
+export const REVIEW_ACTIONS = /\b(?:review|approve|approval|sign\s*off|signoff|verify|verification|qa|test|critique|check)\b/i;
+export const CREATION_ACTIONS = /\b(?:prepare|draft|write|create|author|produce|build|generate|design|compose|setup|set\s*up)\b/i;
 
 const STOP_WORDS = new Set([
   "the", "a", "an", "and", "or", "for", "with", "by", "to", "in", "on", "at", "of", "product", "team", "project"
@@ -31,7 +31,7 @@ const STOP_WORDS = new Set([
 /**
  * Normalizes an artifact phrase into significant tokens for similarity matching.
  */
-function extractArtifactTokens(text: string): string[] {
+export function extractArtifactTokens(text: string): string[] {
   return text
     .toLowerCase()
     .replace(/[^a-z0-9\s]/g, " ")
@@ -41,11 +41,21 @@ function extractArtifactTokens(text: string): string[] {
 
 /**
  * Extracts artifact name following an action verb.
+ * Uses non-capturing groups for action verbs to ensure match[1] reliably
+ * captures the targeted artifact phrase without regex capture group pollution.
  */
-function extractArtifactPhrase(title: string, actionRegex: RegExp): string | null {
-  const match = title.match(new RegExp(`${actionRegex.source}\\s+(?:and\\s+${actionRegex.source}\\s+)?(?:the\\s+)?(.*?)(?:\\s+by|\\s+for|\\s+with|\\s*$|\\.)`, "i"));
+export function extractArtifactPhrase(title: string, actionRegex: RegExp): string | null {
+  if (!title || typeof title !== "string") {
+    return null;
+  }
+  const pattern = new RegExp(
+    `^.*?${actionRegex.source}(?:\\s+and\\s+${actionRegex.source})?\\s+(?:the\\s+|a\\s+|an\\s+)?(.*?)(?:\\s+(?:by|for|with|before|until|at)\\b|\\s*$|\\.)`,
+    "i"
+  );
+  const match = title.match(pattern);
   if (match && match[1]) {
-    return match[1].trim();
+    const trimmed = match[1].trim();
+    return trimmed.length > 0 ? trimmed : null;
   }
   return null;
 }

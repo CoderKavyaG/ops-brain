@@ -130,6 +130,7 @@ describe("NotionTaskWriter", () => {
   it("updates existing page when proposal version increases", async () => {
     let updatePageCalls = 0;
 
+    let lastUpdateBody: any = null;
     const mockClient = new NotionApiClient({
       apiKey: "secret_test_token_12345",
       fetchFn: vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
@@ -146,6 +147,7 @@ describe("NotionTaskWriter", () => {
         if (init?.method === "PATCH") {
           updatePageCalls++;
           const body = JSON.parse(init.body as string);
+          lastUpdateBody = body;
           return new Response(JSON.stringify({
             id: "page-existing-1",
             properties: body.properties,
@@ -170,6 +172,8 @@ describe("NotionTaskWriter", () => {
     expect(result.updated).toBe(1);
     expect(result.proposals[0].status).toBe("UPDATED");
     expect(updatePageCalls).toBe(1);
+    // Ensure execution status on existing page is never overwritten during version upgrade
+    expect(lastUpdateBody?.properties["Status"]).toBeUndefined();
   });
 
   it("detects manual human edits and preserves them without overwriting", async () => {

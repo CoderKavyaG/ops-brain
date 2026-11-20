@@ -195,4 +195,91 @@ describe("NotionProposalSerializer", () => {
     expect(confidenceBullet?.bulleted_list_item?.rich_text[0].plain_text).toContain("HIGH");
     expect(confidenceBullet?.bulleted_list_item?.rich_text[0].plain_text).toContain("Diagnostic score only");
   });
+
+  describe("Milestone 8.3.2 — Execution Status Initialization", () => {
+    it("initializes Execution Status to 'Not Started' on proposal creation when supported by schema", () => {
+      // sampleTasksDataSourceProperties maps "Status" with options including "Not Started"
+      const serialized = serializer.serialize({
+        proposal: sampleTaskProposalForWriteBack,
+        meetingId: "meet-sync-101",
+        mapping,
+        isCreation: true,
+      });
+
+      expect(serialized.properties["Status"]).toEqual({
+        status: { name: "Not Started" },
+      });
+      // Review status remains decoupled
+      expect(serialized.properties["Review Status"]).toEqual({
+        status: { name: "Ready for Approval" },
+      });
+      expect(serialized.diagnostics?.some((d) => d.message.includes("Initialized Execution Status to 'Not Started'"))).toBe(true);
+    });
+
+    it("omits Execution Status and emits a warning when 'Not Started' option is not in schema options", () => {
+      const unsupportedOptionSchema = {
+        "Task Name": { id: "p1", name: "Task Name", type: "title" },
+        "Execution Status": {
+          id: "p2",
+          name: "Execution Status",
+          type: "select",
+          select: {
+            options: [
+              { id: "opt-1", name: "Backlog" },
+              { id: "opt-2", name: "In Progress" },
+            ],
+          },
+        },
+      };
+
+      const customMapping = inspector.inspectAndResolveMapping(
+        "ds-test-1",
+        "db-test-1",
+        unsupportedOptionSchema as any
+      );
+
+      const serialized = serializer.serialize({
+        proposal: sampleTaskProposalForWriteBack,
+        meetingId: "meet-sync-101",
+        mapping: customMapping,
+        isCreation: true,
+      });
+
+      expect(serialized.properties["Execution Status"]).toBeUndefined();
+      expect(serialized.diagnostics?.some((d) => d.level === "WARNING" && d.message.includes("does not support option 'Not Started'"))).toBe(true);
+    });
+
+    it("omits Execution Status and emits a warning when property type is unsupported", () => {
+      const customMapping: any = {
+        isValid: true,
+        dataSourceId: "ds-test-2",
+        databaseId: "db-test-2",
+        mappedFields: {
+          title: { propertyName: "Task Name", propertyType: "title" },
+          executionStatus: { propertyName: "Execution Status", propertyType: "rich_text" },
+        },
+      };
+
+      const serialized = serializer.serialize({
+        proposal: sampleTaskProposalForWriteBack,
+        meetingId: "meet-sync-101",
+        mapping: customMapping,
+        isCreation: true,
+      });
+
+      expect(serialized.properties["Execution Status"]).toBeUndefined();
+      expect(serialized.diagnostics?.some((d) => d.level === "WARNING" && d.message.includes("unsupported type 'rich_text'"))).toBe(true);
+    });
+
+    it("does not populate Execution Status when isCreation is false (update mode)", () => {
+      const serialized = serializer.serialize({
+        proposal: sampleTaskProposalForWriteBack,
+        meetingId: "meet-sync-101",
+        mapping,
+        isCreation: false,
+      });
+
+      expect(serialized.properties["Status"]).toBeUndefined();
+    });
+  });
 });
