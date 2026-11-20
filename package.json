@@ -8,6 +8,7 @@
     "test:watch": "vitest",
     "benchmark": "vitest run tests/benchmark/live-benchmark.test.ts",
     "demo": "npx tsx src/cli/demo.ts",
+    "notion:demo": "npx tsx src/cli/notion-demo.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

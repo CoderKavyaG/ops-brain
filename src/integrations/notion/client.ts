@@ -60,6 +60,45 @@ export class NotionApiClient {
   }
 
   /**
+   * Fetches the bot user associated with the API token (GET /v1/users/me).
+   * Verifies authentication and returns workspace identity information.
+   */
+  async getMe(): Promise<{
+    id: string;
+    name?: string;
+    type?: string;
+    avatar_url?: string | null;
+    bot?: { owner?: { type?: string; workspace?: boolean }; workspace_name?: string };
+  }> {
+    const url = `${this.baseUrl}/users/me`;
+    return this.request(url);
+  }
+
+  /**
+   * Lists users in the workspace (GET /v1/users).
+   * Useful for discovering teammates and resolving assignees to Notion user IDs.
+   */
+  async listUsers(cursor?: string, pageSize = 100): Promise<{
+    results: Array<{
+      id: string;
+      name?: string;
+      type?: "person" | "bot";
+      avatar_url?: string | null;
+      person?: { email?: string };
+    }>;
+    has_more: boolean;
+    next_cursor: string | null;
+  }> {
+    const params = new URLSearchParams();
+    params.set("page_size", Math.min(pageSize, 100).toString());
+    if (cursor) {
+      params.set("start_cursor", cursor);
+    }
+    const url = `${this.baseUrl}/users?${params.toString()}`;
+    return this.request(url);
+  }
+
+  /**
    * Fetches a single page by ID.
    */
   async getPage(pageId: string): Promise<NotionPageResponse> {

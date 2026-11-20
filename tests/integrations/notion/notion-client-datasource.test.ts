@@ -79,4 +79,62 @@ describe("NotionApiClient queryDataSource (Milestone 7.3.1)", () => {
     expect(res.results).toHaveLength(1);
     expect(res.results[0].id).toBe("page-1");
   });
+
+  it("fetches authenticated bot user information via getMe", async () => {
+    const mockFetch = vi.fn(async (url: string | URL | Request) => {
+      if (url.toString().includes("/users/me")) {
+        return new Response(
+          JSON.stringify({
+            object: "user",
+            id: "bot-ops-brain",
+            name: "Ops Brain Bot",
+            type: "bot",
+            bot: { workspace_name: "Lumina Workspace" },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response("Not found", { status: 404 });
+    });
+
+    const client = new NotionApiClient({
+      apiKey: "secret_test_token",
+      fetchFn: mockFetch as any,
+    });
+
+    const bot = await client.getMe();
+    expect(bot.id).toBe("bot-ops-brain");
+    expect(bot.name).toBe("Ops Brain Bot");
+    expect(bot.bot?.workspace_name).toBe("Lumina Workspace");
+  });
+
+  it("lists workspace users via listUsers", async () => {
+    const mockFetch = vi.fn(async (url: string | URL | Request) => {
+      if (url.toString().includes("/users")) {
+        return new Response(
+          JSON.stringify({
+            object: "list",
+            results: [
+              { object: "user", id: "usr-1", name: "Maya Patel", type: "person" },
+              { object: "user", id: "usr-2", name: "Leo Chen", type: "person" },
+            ],
+            has_more: false,
+            next_cursor: null,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response("Not found", { status: 404 });
+    });
+
+    const client = new NotionApiClient({
+      apiKey: "secret_test_token",
+      fetchFn: mockFetch as any,
+    });
+
+    const userList = await client.listUsers();
+    expect(userList.results).toHaveLength(2);
+    expect(userList.results[0].name).toBe("Maya Patel");
+    expect(userList.results[1].name).toBe("Leo Chen");
+  });
 });

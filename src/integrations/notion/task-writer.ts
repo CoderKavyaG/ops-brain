@@ -148,8 +148,75 @@ export class NotionTaskWriter {
 
     try {
       const dbResponse = await this.client.getDatabase(cleanDbId);
-      if (!dbResponse.data_sources || dbResponse.data_sources.length === 0) {
-        const message = `Database container (${cleanDbId}) does not expose any data sources under Notion API 2026-03-11. Target Tasks database must have an associated data source to create pages.`;
+      if (dbResponse.data_sources && dbResponse.data_sources.length > 0) {
+        dataSourceId = dbResponse.data_sources[0].id;
+        batchDiagnostics.push({
+          level: "INFO",
+          message: `Discovered primary data source "${dataSourceId}" from database "${cleanDbId}"`,
+        });
+
+        // Fetch properties from data source
+        try {
+          const dsResponse = await this.client.getDataSource(dataSourceId);
+          schemaProperties = dsResponse.properties ?? {};
+        } catch {
+          schemaProperties = dbResponse.properties ?? {};
+        }
+      } else if (dbResponse.properties && Object.keys(dbResponse.properties).length > 0) {
+        dataSourceId = cleanDbId;
+        schemaProperties = dbResponse.properties;
+        batchDiagnostics.push({
+          level: "INFO",
+          message: `Using database container "${cleanDbId}" directly (schema has ${Object.keys(schemaProperties).length} properties)`,
+        });
+      } else {
+        // Try direct data source lookup in case cleanDbId was already a data source ID
+        try {
+          const dsResponse = await this.client.getDataSource(cleanDbId);
+          dataSourceId = cleanDbId;
+          schemaProperties = dsResponse.properties ?? {};
+          batchDiagnostics.push({
+            level: "INFO",
+            message: `Target ID "${cleanDbId}" verified directly as a data source ID`,
+          });
+        } catch {
+          const message = `Database container (${cleanDbId}) does not expose any data sources under Notion API 2026-03-11. Target Tasks database must have an associated data source to create pages.`;
+          batchDiagnostics.push({ level: "ERROR", message });
+
+          return {
+            meetingId,
+            dataSourceId: cleanDbId,
+            databaseId: cleanDbId,
+            totalProposals: proposals.length,
+            created: 0,
+            updated: 0,
+            skippedDuplicate: 0,
+            conflicts: 0,
+            failed: proposals.length,
+            proposals: proposals.map((p) => ({
+              proposalId: p.id,
+              status: "FAILED",
+              error: message,
+              diagnostics: [{ level: "ERROR", message }],
+            })),
+            diagnostics: batchDiagnostics,
+          };
+        }
+      }
+    } catch (err: unknown) {
+      // Direct data source resolution fallback when getDatabase fails (e.g. ID is a data source)
+      try {
+        const dsResponse = await this.client.getDataSource(cleanDbId);
+        dataSourceId = cleanDbId;
+        schemaProperties = dsResponse.properties ?? {};
+        batchDiagnostics.push({
+          level: "INFO",
+          message: `Target ID "${cleanDbId}" resolved directly as data source ID`,
+        });
+      } catch {
+        const message = `Failed to access Tasks database or data source (${cleanDbId}): ${
+          err instanceof Error ? err.message : String(err)
+        }`;
         batchDiagnostics.push({ level: "ERROR", message });
 
         return {
@@ -171,44 +238,6 @@ export class NotionTaskWriter {
           diagnostics: batchDiagnostics,
         };
       }
-
-      dataSourceId = dbResponse.data_sources[0].id;
-      batchDiagnostics.push({
-        level: "INFO",
-        message: `Discovered primary data source "${dataSourceId}" from database "${cleanDbId}"`,
-      });
-
-      // Fetch properties from data source
-      try {
-        const dsResponse = await this.client.getDataSource(dataSourceId);
-        schemaProperties = dsResponse.properties ?? {};
-      } catch (dsErr) {
-        schemaProperties = dbResponse.properties ?? {};
-      }
-    } catch (err: unknown) {
-      const message = `Failed to access Tasks database (${cleanDbId}): ${
-        err instanceof Error ? err.message : String(err)
-      }`;
-      batchDiagnostics.push({ level: "ERROR", message });
-
-      return {
-        meetingId,
-        dataSourceId: cleanDbId,
-        databaseId: cleanDbId,
-        totalProposals: proposals.length,
-        created: 0,
-        updated: 0,
-        skippedDuplicate: 0,
-        conflicts: 0,
-        failed: proposals.length,
-        proposals: proposals.map((p) => ({
-          proposalId: p.id,
-          status: "FAILED",
-          error: message,
-          diagnostics: [{ level: "ERROR", message }],
-        })),
-        diagnostics: batchDiagnostics,
-      };
     }
 
     // Phase 2: Schema Inspection & Mapping Layer
@@ -595,11 +624,13 @@ export class NotionTaskWriter {
 
     // Create new proposal page in Notion
     try {
+      const parentPayload =
+        dataSourceId === databaseId
+          ? ({ type: "database_id" as const, database_id: databaseId })
+          : ({ type: "data_source_id" as const, data_source_id: dataSourceId });
+
       const newPage = await this.client.createPage({
-        parent: {
-          type: "data_source_id",
-          data_source_id: dataSourceId,
-        },
+        parent: parentPayload,
         properties: serialized.properties,
         children: serialized.children,
       });
