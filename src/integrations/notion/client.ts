@@ -1,0 +1,180 @@
+import {
+  NOTION_API_VERSION,
+  NOTION_BASE_URL,
+  type NotionPageResponse,
+  type NotionBlockObject,
+  type NotionBlockChildrenResponse,
+} from "./types.js";
+
+export interface NotionClientOptions {
+  apiKey: string;
+  apiVersion?: string;
+  baseUrl?: string;
+  fetchFn?: typeof fetch;
+  timeoutMs?: number;
+}
+
+export class NotionApiError extends Error {
+  constructor(
+    message: string,
+    public readonly statusCode: number,
+    public readonly code?: string,
+    public readonly rawBody?: unknown
+  ) {
+    super(message);
+    this.name = "NotionApiError";
+  }
+}
+
+/**
+ * Robust HTTP client for the Notion REST API.
+ * Uses Node's native fetch, enforces the official 2022-06-28 API version,
+ * handles pagination, and provides sanitized error diagnostics.
+ */
+export class NotionApiClient {
+  private readonly apiKey: string;
+  private readonly apiVersion: string;
+  private readonly baseUrl: string;
+  private readonly fetchFn: typeof fetch;
+  private readonly timeoutMs: number;
+
+  constructor(options: NotionClientOptions) {
+    if (!options.apiKey || options.apiKey.trim() === "") {
+      throw new Error("Notion API key must be provided and non-empty");
+    }
+    this.apiKey = options.apiKey.trim();
+    this.apiVersion = options.apiVersion ?? NOTION_API_VERSION;
+    this.baseUrl = (options.baseUrl ?? NOTION_BASE_URL).replace(/\/+$/, "");
+    this.fetchFn = options.fetchFn ?? globalThis.fetch;
+    this.timeoutMs = options.timeoutMs ?? 15000;
+  }
+
+  private getHeaders(): Record<string, string> {
+    return {
+      Authorization: `Bearer ${this.apiKey}`,
+      "Notion-Version": this.apiVersion,
+      "Content-Type": "application/json",
+    };
+  }
+
+  /**
+   * Fetches a single page by ID.
+   */
+  async getPage(pageId: string): Promise<NotionPageResponse> {
+    const cleanId = pageId.replace(/-/g, "");
+    const url = `${this.baseUrl}/pages/${cleanId}`;
+    return this.request<NotionPageResponse>(url);
+  }
+
+  /**
+   * Fetches one page of block children.
+   */
+  async getBlockChildren(
+    blockId: string,
+    cursor?: string,
+    pageSize = 100
+  ): Promise<NotionBlockChildrenResponse> {
+    const cleanId = blockId.replace(/-/g, "");
+    const params = new URLSearchParams();
+    params.set("page_size", Math.min(pageSize, 100).toString());
+    if (cursor) {
+      params.set("start_cursor", cursor);
+    }
+    const url = `${this.baseUrl}/blocks/${cleanId}/children?${params.toString()}`;
+    return this.request<NotionBlockChildrenResponse>(url);
+  }
+
+  /**
+   * Recursively fetches all block children for a given parent block or page,
+   * handling pagination across multiple pages and nested blocks.
+   */
+  async getAllBlockChildren(
+    blockId: string,
+    maxDepth = 5,
+    currentDepth = 0
+  ): Promise<NotionBlockObject[]> {
+    if (currentDepth > maxDepth) {
+      return [];
+    }
+
+    const allBlocks: NotionBlockObject[] = [];
+    let nextCursor: string | null = null;
+    let hasMore = true;
+
+    while (hasMore) {
+      const response = await this.getBlockChildren(
+        blockId,
+        nextCursor ?? undefined
+      );
+      for (const block of response.results) {
+        if (block.has_children && currentDepth < maxDepth) {
+          // Recursively fetch nested children (e.g. toggle, nested list item, callout)
+          const children = await this.getAllBlockChildren(
+            block.id,
+            maxDepth,
+            currentDepth + 1
+          );
+          block.children = children;
+        }
+        allBlocks.push(block);
+      }
+      hasMore = response.has_more;
+      nextCursor = response.next_cursor;
+    }
+
+    return allBlocks;
+  }
+
+  private async request<T>(url: string, options: RequestInit = {}): Promise<T> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+
+    try {
+      const response = await this.fetchFn(url, {
+        ...options,
+        headers: {
+          ...this.getHeaders(),
+          ...(options.headers as Record<string, string> | undefined),
+        },
+        signal: controller.signal,
+      });
+
+      if (!response.ok) {
+        let errBody: any = null;
+        try {
+          errBody = await response.json();
+        } catch {
+          // ignore json parse errors
+        }
+
+        const message =
+          errBody?.message ??
+          `Notion API error HTTP ${response.status}: ${response.statusText}`;
+        const code = errBody?.code ?? `HTTP_${response.status}`;
+        throw new NotionApiError(message, response.status, code, errBody);
+      }
+
+      return (await response.json()) as T;
+    } catch (err: unknown) {
+      if (err instanceof NotionApiError) {
+        throw err;
+      }
+      if (err instanceof Error && err.name === "AbortError") {
+        throw new NotionApiError(
+          `Notion API request timed out after ${this.timeoutMs}ms`,
+          408,
+          "REQUEST_TIMEOUT"
+        );
+      }
+      throw new NotionApiError(
+        `Failed to reach Notion API: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+        500,
+        "NETWORK_ERROR"
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}
