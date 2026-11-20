@@ -130,7 +130,9 @@ export class TasksSchemaInspector {
           message: `Mapped Task Title to property "${resolvedTitle.name}" (type: title)`,
         });
       } else {
-        const titleProps = Object.values(schemaProperties).filter((p) => p.type === "title");
+        const titleProps = Object.entries(schemaProperties)
+          .map(([name, p]) => ({ ...p, name: p.name || name }))
+          .filter((p) => p.type === "title");
         if (titleProps.length === 1 && !isExplicitTitle) {
           const fallbackTitle = titleProps[0];
           mappedFields.title = {
@@ -523,7 +525,7 @@ export class TasksSchemaInspector {
       for (const [propName, prop] of Object.entries(schemaProperties)) {
         if (propName.toLowerCase() === name.toLowerCase()) {
           if (!allowedTypes || allowedTypes.includes(prop.type)) {
-            return prop;
+            return { ...prop, name: prop.name || propName };
           }
         }
       }
@@ -538,7 +540,7 @@ export class TasksSchemaInspector {
     for (const name of candidateNames) {
       for (const [propName, prop] of Object.entries(schemaProperties)) {
         if (propName.toLowerCase() === name.toLowerCase()) {
-          return prop;
+          return { ...prop, name: prop.name || propName };
         }
       }
     }
@@ -553,7 +555,7 @@ export class TasksSchemaInspector {
     const lowerCandidates = candidateNames.map((c) => c.toLowerCase());
     for (const [propName, prop] of Object.entries(schemaProperties)) {
       if (lowerCandidates.includes(propName.toLowerCase())) {
-        matches.push(prop);
+        matches.push({ ...prop, name: prop.name || propName });
       }
     }
     return matches;

@@ -1,0 +1,102 @@
+import type { MeetingInput } from "../contracts/input.js";
+import type { TaskProposal } from "../contracts/task-proposal.js";
+import type { DependencyGraphResult } from "../graph/types.js";
+import type { ProposalWriteResult } from "../integrations/notion/types.js";
+import type { TransitionResult } from "../engine/types.js";
+import type { NotificationResult } from "../notifications/types.js";
+
+export type WorkflowStage =
+  | "INGESTION"
+  | "EXTRACTION_VALIDATION"
+  | "NOTION_WRITEBACK"
+  | "HUMAN_APPROVAL"
+  | "TASK_ACTIVATION"
+  | "NOTIFICATION";
+
+export interface WorkflowStageEvent {
+  stage: WorkflowStage;
+  status: "STARTED" | "COMPLETED" | "SKIPPED" | "FAILED" | "WARNING";
+  timestamp: string;
+  summary: string;
+  details?: Record<string, unknown>;
+}
+
+export interface WorkflowRunInput {
+  meetingPageId?: string;
+  directMeetingInput?: MeetingInput;
+  tasksDatabaseId?: string;
+  sourceVersion?: number;
+  dryRun?: boolean; // When true, generates write-back preview without updating Notion
+  simulationMode?: boolean; // Explicit flag indicating simulated offline execution vs live API
+  autoApproveForDemo?: {
+    actorId: string;
+    actorName: string;
+    signature?: string;
+  };
+  autoActivateForDemo?: boolean;
+  notifyActivated?: boolean;
+}
+
+export interface WorkflowRunResult {
+  runId: string;
+  status: "COMPLETED" | "PARTIAL_SUCCESS" | "REJECTED" | "FAILED";
+  meetingId: string;
+  sourceIdentity: string;
+  sourceVersion: number;
+  isSimulated: boolean;
+  ingestion: {
+    status: string;
+    sourcePageUrl: string;
+    retrievedAt: string;
+    title: string;
+  };
+  extraction: {
+    totalProposals: number;
+    readyForApproval: number;
+    needsClarification: number;
+    proposals: TaskProposal[];
+    graph: DependencyGraphResult | null;
+  };
+  writeBack?: {
+    databaseId?: string;
+    created: number;
+    updated: number;
+    skippedDuplicate: number;
+    conflicts: number;
+    failed: number;
+    proposals: ProposalWriteResult[];
+  };
+  approval?: {
+    attempted: boolean;
+    approvedCount: number;
+    rejectedCount: number;
+    results: TransitionResult[];
+  };
+  activation?: {
+    attempted: boolean;
+    activatedCount: number;
+    results: TransitionResult[];
+  };
+  notifications?: {
+    attempted: boolean;
+    dispatchedCount: number;
+    results: NotificationResult[];
+  };
+  diagnostics: Array<{
+    stage: string;
+    level: "INFO" | "WARNING" | "ERROR";
+    message: string;
+  }>;
+  events: WorkflowStageEvent[];
+  observability: {
+    startedAt: string;
+    completedAt: string;
+    durationMs: number;
+    costEstimate?: {
+      model?: string;
+      promptTokens?: number;
+      completionTokens?: number;
+      estimatedCostUsd?: number;
+    };
+  };
+}

@@ -1,0 +1,562 @@
+import { describe, it, expect, vi } from "vitest";
+import { NotionApiClient, NotionApiError } from "../../src/integrations/notion/client.js";
+import { MockExtractionAdapter } from "../../src/pipeline/mock-adapter.js";
+import { OpsBrainWorkflowOrchestrator } from "../../src/workflow/orchestrator.js";
+import { MockNotificationAdapter } from "../../src/notifications/notification-service.js";
+import type { RawExtractionResult } from "../../src/contracts/index.js";
+import {
+  luminaTeamDirectory,
+  luminaProjectDirectory,
+  sampleLuminaMeetingInput,
+  sampleLuminaExtractionResult,
+} from "../../src/fixtures/d2c-meeting-fixture.js";
+import type {
+  ActorAuthenticator,
+  AuthenticatedActor,
+  UntrustedActorContext,
+} from "../../src/engine/types.js";
+import type { NotionPageResponse } from "../../src/integrations/notion/types.js";
+
+class TestWorkflowAuthenticator implements ActorAuthenticator {
+  async authenticate(context: UntrustedActorContext): Promise<AuthenticatedActor> {
+    if (context.actorId === "usr-maya") {
+      return {
+        actorId: "usr-maya",
+        actorName: "Maya Patel",
+        actorEmail: "maya@luminaskincare.com",
+        isAuthorizedReviewer: true,
+        authMethod: "MOCK_TEST_ADAPTER",
+      };
+    }
+    return {
+      actorId: context.actorId ?? "unknown",
+      actorName: "Guest Actor",
+      isAuthorizedReviewer: false,
+      authMethod: "MOCK_TEST_ADAPTER",
+    };
+  }
+}
+
+function createSampleTaskPage(overrides: {
+  status?: string;
+  execStatus?: string;
+  version?: number;
+  hash?: string;
+} = {}): NotionPageResponse {
+  return {
+    id: "page-task-test",
+    created_time: "2026-11-20T10:00:00.000Z",
+    last_edited_time: "2026-11-20T10:00:00.000Z",
+    parent: { type: "data_source_id", data_source_id: "ds-tasks-101" },
+    archived: false,
+    properties: {
+      "Task Name": {
+        type: "title",
+        title: [{ plain_text: "Finalize warehouse 3PL packaging contract" }],
+      },
+      "Review Status": {
+        type: "status",
+        status: { id: "opt-1", name: overrides.status ?? "Ready for Approval" },
+      },
+      "Execution Status": {
+        type: "status",
+        status: { id: "opt-exec-1", name: overrides.execStatus ?? "Not Started" },
+      },
+      "Proposal Version": {
+        type: "number",
+        number: overrides.version ?? 1,
+      },
+      ...(overrides.hash
+        ? {
+            "Proposal Hash": {
+              type: "rich_text",
+              rich_text: [{ plain_text: overrides.hash }],
+            },
+          }
+        : {}),
+    },
+  };
+}
+
+describe("OpsBrainWorkflowOrchestrator (Milestone 7.4)", () => {
+  const authenticator = new TestWorkflowAuthenticator();
+
+  it("1. executes complete end-to-end workflow: ingestion -> extraction -> write -> approval -> activation -> notification", async () => {
+    let patchCalls = 0;
+    const mockClient = new NotionApiClient({
+      apiKey: "secret_test_token",
+      fetchFn: vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+        const urlStr = url.toString();
+        if (init?.method === "PATCH") {
+          patchCalls++;
+          return new Response(JSON.stringify(createSampleTaskPage({ status: "Approved", execStatus: "In Progress" })), { status: 200 });
+        }
+        if (init?.method === "POST" && urlStr.includes("/pages")) {
+          return new Response(JSON.stringify(createSampleTaskPage()), { status: 200 });
+        }
+        return new Response(
+          JSON.stringify(createSampleTaskPage({ status: patchCalls > 0 ? "Approved" : "Ready for Approval", execStatus: patchCalls > 1 ? "In Progress" : "Not Started" })),
+          { status: 200 }
+        );
+      }) as any,
+    });
+
+    const notifications = new MockNotificationAdapter();
+    const extractor = new MockExtractionAdapter(sampleLuminaExtractionResult);
+
+    const orchestrator = new OpsBrainWorkflowOrchestrator({
+      client: mockClient,
+      extractor,
+      teamDirectory: luminaTeamDirectory,
+      projectDirectory: luminaProjectDirectory,
+      authenticator,
+      notificationService: notifications,
+    });
+
+    const result = await orchestrator.runWorkflow({
+      directMeetingInput: sampleLuminaMeetingInput,
+      tasksDatabaseId: "db-tasks-101",
+      dryRun: true, // Use simulated preview write
+      autoApproveForDemo: {
+        actorId: "usr-maya",
+        actorName: "Maya Patel",
+      },
+      autoActivateForDemo: true,
+      notifyActivated: true,
+    });
+
+    expect(result.status).toBe("COMPLETED");
+    expect(result.runId).toMatch(/^run-\d+/);
+    expect(result.meetingId).toBe(sampleLuminaMeetingInput.id);
+    expect(result.extraction.totalProposals).toBe(5);
+
+    // Review counts
+    expect(result.extraction.readyForApproval).toBe(3);
+    expect(result.extraction.needsClarification).toBe(2); // 1 ambiguous owner + 1 conditional task
+
+    // Approval counts
+    expect(result.approval?.approvedCount).toBe(3);
+    expect(result.approval?.rejectedCount).toBe(0);
+
+    // Activation counts
+    expect(result.activation?.activatedCount).toBe(3);
+
+    // Notification counts (Strictly for the 3 activated tasks)
+    expect(notifications.dispatched).toHaveLength(3);
+    expect(notifications.dispatched.map((n) => n.title)).toEqual([
+      "Finalize warehouse 3PL packaging contract",
+      "Review and approve final packaging photography",
+      "Launch email teaser campaign",
+    ]);
+  });
+
+  it("2. safely rejects incomplete or in-progress meeting notes", async () => {
+    const mockClient = new NotionApiClient({
+      apiKey: "secret_test_token",
+      fetchFn: vi.fn(async () => {
+        // Notion page with placeholder block indicating recording is still processing
+        return new Response(
+          JSON.stringify({
+            id: "page-incomplete-101",
+            object: "page",
+            created_time: "2026-11-20T10:00:00Z",
+            last_edited_time: "2026-11-20T10:00:00Z",
+            properties: {
+              Name: { type: "title", title: [{ plain_text: "Standup Notes" }] },
+            },
+          }),
+          { status: 200 }
+        );
+      }) as any,
+    });
+
+    // Mock block children showing transcript generating
+    mockClient.getBlockChildren = vi.fn(async () => {
+      return {
+        results: [
+          {
+            id: "blk-1",
+            type: "paragraph",
+            paragraph: { rich_text: [{ plain_text: "Transcript generating... please wait" }] },
+          },
+        ],
+        has_more: false,
+        next_cursor: null,
+      } as any;
+    });
+
+    const orchestrator = new OpsBrainWorkflowOrchestrator({
+      client: mockClient,
+      extractor: new MockExtractionAdapter(sampleLuminaExtractionResult),
+      teamDirectory: luminaTeamDirectory,
+      projectDirectory: luminaProjectDirectory,
+    });
+
+    const result = await orchestrator.runWorkflow({
+      meetingPageId: "page-incomplete-101",
+    });
+
+    expect(result.status).toBe("REJECTED");
+    expect(result.extraction.totalProposals).toBe(0);
+    expect(result.events.some((e) => e.stage === "INGESTION" && e.status === "WARNING")).toBe(true);
+  });
+
+  it("3. avoids reprocessing unchanged meeting content via idempotency cache", async () => {
+    const mockClient = new NotionApiClient({
+      apiKey: "secret_test_token",
+      fetchFn: vi.fn(async () => new Response(JSON.stringify(createSampleTaskPage()), { status: 200 })) as any,
+    });
+
+    const orchestrator = new OpsBrainWorkflowOrchestrator({
+      client: mockClient,
+      extractor: new MockExtractionAdapter(sampleLuminaExtractionResult),
+      teamDirectory: luminaTeamDirectory,
+      projectDirectory: luminaProjectDirectory,
+    });
+
+    // Run 1: initial processing
+    const run1 = await orchestrator.runWorkflow({
+      directMeetingInput: sampleLuminaMeetingInput,
+      dryRun: true,
+    });
+    expect(run1.status).toBe("COMPLETED");
+
+    // Run 2: identical input immediately re-sent
+    const run2 = await orchestrator.runWorkflow({
+      directMeetingInput: sampleLuminaMeetingInput,
+      dryRun: true,
+    });
+
+    expect(run2.status).toBe("COMPLETED");
+    expect(run2.diagnostics.some((d) => d.message.includes("unchanged since last run"))).toBe(true);
+    expect(run2.events.some((e) => e.stage === "INGESTION" && e.status === "SKIPPED")).toBe(true);
+  });
+
+  it("4. handles model timeouts and extraction errors safely", async () => {
+    const mockClient = new NotionApiClient({
+      apiKey: "secret_test_token",
+      fetchFn: vi.fn(async () => new Response(JSON.stringify(createSampleTaskPage()), { status: 200 })) as any,
+    });
+
+    // Failing extractor simulating timeout
+    const timeoutExtractor: any = {
+      extract: vi.fn(async () => {
+        throw new Error("OpenRouter API request timed out after 30000ms");
+      }),
+    };
+
+    const orchestrator = new OpsBrainWorkflowOrchestrator({
+      client: mockClient,
+      extractor: timeoutExtractor,
+      teamDirectory: luminaTeamDirectory,
+      projectDirectory: luminaProjectDirectory,
+    });
+
+    const result = await orchestrator.runWorkflow({
+      directMeetingInput: sampleLuminaMeetingInput,
+      dryRun: true,
+    });
+
+    expect(result.status).toBe("REJECTED");
+    expect(result.extraction.totalProposals).toBe(0);
+    expect(result.diagnostics.some((d) => d.message.includes("timed out"))).toBe(true);
+  });
+
+  it("5. handles invalid extraction output format without crashing", async () => {
+    const mockClient = new NotionApiClient({
+      apiKey: "secret_test_token",
+      fetchFn: vi.fn(async () => new Response(JSON.stringify(createSampleTaskPage()), { status: 200 })) as any,
+    });
+
+    // Extractor returns invalid schema
+    const invalidExtractor: any = {
+      extract: vi.fn(async () => {
+        return { invalidKey: "corrupted response", notTasks: true };
+      }),
+    };
+
+    const orchestrator = new OpsBrainWorkflowOrchestrator({
+      client: mockClient,
+      extractor: invalidExtractor,
+      teamDirectory: luminaTeamDirectory,
+      projectDirectory: luminaProjectDirectory,
+    });
+
+    const result = await orchestrator.runWorkflow({
+      directMeetingInput: sampleLuminaMeetingInput,
+      dryRun: true,
+    });
+
+    expect(result.status).toBe("REJECTED");
+    expect(result.extraction.totalProposals).toBe(0);
+    expect(result.diagnostics.some((d) => d.message.toLowerCase().includes("validation"))).toBe(true);
+  });
+
+  it("6. correctly flags ambiguous owner with NEEDS_CLARIFICATION", async () => {
+    const mockClient = new NotionApiClient({
+      apiKey: "secret_test_token",
+      fetchFn: vi.fn(async () => new Response(JSON.stringify(createSampleTaskPage()), { status: 200 })) as any,
+    });
+
+    const orchestrator = new OpsBrainWorkflowOrchestrator({
+      client: mockClient,
+      extractor: new MockExtractionAdapter(sampleLuminaExtractionResult),
+      teamDirectory: luminaTeamDirectory,
+      projectDirectory: luminaProjectDirectory,
+    });
+
+    const result = await orchestrator.runWorkflow({
+      directMeetingInput: sampleLuminaMeetingInput,
+      dryRun: true,
+    });
+
+    const marketingTask = result.extraction.proposals.find((p) => p.title.includes("box redesign"));
+    expect(marketingTask).toBeDefined();
+    expect(marketingTask?.owner.status).toBe("AMBIGUOUS");
+    expect(marketingTask?.reviewStatus).toBe("NEEDS_CLARIFICATION");
+    expect(marketingTask?.ambiguityFlags).toContain("AMBIGUOUS_OWNER");
+  });
+
+  it("7. correctly marks unresolved project with NEEDS_CLARIFICATION", async () => {
+    const mockClient = new NotionApiClient({
+      apiKey: "secret_test_token",
+      fetchFn: vi.fn(async () => new Response(JSON.stringify(createSampleTaskPage()), { status: 200 })) as any,
+    });
+
+    // Extraction result with unknown project mention
+    const unknownProjectExtraction = {
+      ...sampleLuminaExtractionResult,
+      tasks: [
+        {
+          ...sampleLuminaExtractionResult.tasks[0],
+          rawProject: "Secret Project X",
+        },
+      ],
+    };
+
+    const orchestrator = new OpsBrainWorkflowOrchestrator({
+      client: mockClient,
+      extractor: new MockExtractionAdapter(unknownProjectExtraction),
+      teamDirectory: luminaTeamDirectory,
+      projectDirectory: luminaProjectDirectory,
+    });
+
+    const result = await orchestrator.runWorkflow({
+      directMeetingInput: sampleLuminaMeetingInput,
+      dryRun: true,
+    });
+
+    const task = result.extraction.proposals[0];
+    expect(task.project.status).toBe("UNRESOLVED");
+    expect(task.reviewStatus).toBe("NEEDS_CLARIFICATION");
+    expect(task.ambiguityFlags).toContain("UNRESOLVED_PROJECT");
+  });
+
+  it("8. ensures conditional statements are flagged and not committed", async () => {
+    const mockClient = new NotionApiClient({
+      apiKey: "secret_test_token",
+      fetchFn: vi.fn(async () => new Response(JSON.stringify(createSampleTaskPage()), { status: 200 })) as any,
+    });
+
+    const orchestrator = new OpsBrainWorkflowOrchestrator({
+      client: mockClient,
+      extractor: new MockExtractionAdapter(sampleLuminaExtractionResult),
+      teamDirectory: luminaTeamDirectory,
+      projectDirectory: luminaProjectDirectory,
+    });
+
+    const result = await orchestrator.runWorkflow({
+      directMeetingInput: sampleLuminaMeetingInput,
+      dryRun: true,
+    });
+
+    const ribbonTask = result.extraction.proposals.find((p) => p.title.includes("gift ribbon"));
+    expect(ribbonTask).toBeDefined();
+    expect(ribbonTask?.isConditional).toBe(true);
+    expect(ribbonTask?.reviewStatus).toBe("NEEDS_CLARIFICATION");
+    expect(ribbonTask?.ambiguityFlags).toContain("CONDITIONAL_COMMITMENT");
+  });
+
+  it("9. detects dependency cycles and flags graph diagnostics", async () => {
+    const mockClient = new NotionApiClient({
+      apiKey: "secret_test_token",
+      fetchFn: vi.fn(async () => new Response(JSON.stringify(createSampleTaskPage()), { status: 200 })) as any,
+    });
+
+    // Cyclic dependency: Task 1 depends on Task 2, Task 2 depends on Task 1
+    const cyclicExtraction: RawExtractionResult = {
+      tasks: [
+        {
+          tempId: "T1",
+          title: "Setup database",
+          description: "Setup db",
+          rawOwner: "Leo",
+          rawDueDate: "November 28",
+          rawProject: "Q4 Holiday Bundle Launch",
+          rawDependencies: [
+            {
+              taskReference: "Run migration",
+              relationshipType: "DEPENDS_ON" as const,
+              evidenceQuote: "once migration runs",
+            },
+          ],
+          evidenceQuote: "Leo will setup database once migration runs",
+          confidence: "HIGH" as const,
+          isConditional: false,
+        },
+        {
+          tempId: "T2",
+          title: "Run migration",
+          description: "Run schema migration",
+          rawOwner: "Maya",
+          rawDueDate: "November 24",
+          rawProject: "Q4 Holiday Bundle Launch",
+          rawDependencies: [
+            {
+              taskReference: "Setup database",
+              relationshipType: "DEPENDS_ON" as const,
+              evidenceQuote: "once database is setup",
+            },
+          ],
+          evidenceQuote: "Maya will run migration once database is setup",
+          confidence: "HIGH" as const,
+          isConditional: false,
+        },
+      ],
+    };
+
+    const orchestrator = new OpsBrainWorkflowOrchestrator({
+      client: mockClient,
+      extractor: new MockExtractionAdapter(cyclicExtraction),
+      teamDirectory: luminaTeamDirectory,
+      projectDirectory: luminaProjectDirectory,
+    });
+
+    const result = await orchestrator.runWorkflow({
+      directMeetingInput: sampleLuminaMeetingInput,
+      dryRun: true,
+    });
+
+    expect(result.extraction.graph?.hasCycles).toBe(true);
+    expect(result.extraction.graph?.isApprovalReady).toBe(false);
+  });
+
+  it("10. isolates partial proposal write failures without aborting other valid proposals", async () => {
+    let callCount = 0;
+    const mockClient = new NotionApiClient({
+      apiKey: "secret_test_token",
+      fetchFn: vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+        const urlStr = url.toString();
+        if (init?.method === "POST" && urlStr.includes("/pages")) {
+          callCount++;
+          // Fail the 2nd page creation
+          if (callCount === 2) {
+            return new Response(JSON.stringify({ object: "error", status: 500, message: "Notion service error" }), { status: 500 });
+          }
+          return new Response(JSON.stringify({ id: `page-${callCount}`, properties: {} }), { status: 200 });
+        }
+        if (urlStr.includes("/databases/")) {
+          return new Response(JSON.stringify({ id: "db-tasks-101", data_sources: [{ id: "ds-tasks-101" }] }), { status: 200 });
+        }
+        if (urlStr.includes("/data_sources/")) {
+          if (urlStr.endsWith("/query")) {
+            return new Response(JSON.stringify({ results: [], has_more: false }), { status: 200 });
+          }
+          return new Response(
+            JSON.stringify({
+              id: "ds-tasks-101",
+              properties: {
+                "Task Name": { type: "title" },
+                "Review Status": {
+                  type: "status",
+                  status: { options: [{ name: "Ready for Approval" }, { name: "Approved" }] },
+                },
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response("Not found", { status: 404 });
+      }) as any,
+    });
+
+    const orchestrator = new OpsBrainWorkflowOrchestrator({
+      client: mockClient,
+      extractor: new MockExtractionAdapter(sampleLuminaExtractionResult),
+      teamDirectory: luminaTeamDirectory,
+      projectDirectory: luminaProjectDirectory,
+    });
+
+    const result = await orchestrator.runWorkflow({
+      directMeetingInput: sampleLuminaMeetingInput,
+      tasksDatabaseId: "db-tasks-101",
+      dryRun: false,
+    });
+
+    // 1 failure should NOT crash workflow: status is PARTIAL_SUCCESS
+    expect(result.status).toBe("PARTIAL_SUCCESS");
+    expect(result.writeBack?.failed).toBe(1);
+    expect(result.writeBack?.created).toBe(4);
+  });
+
+  it("11. suppresses notification dispatch for unapproved and ambiguous proposals", async () => {
+    const mockClient = new NotionApiClient({
+      apiKey: "secret_test_token",
+      fetchFn: vi.fn(async () => new Response(JSON.stringify(createSampleTaskPage()), { status: 200 })) as any,
+    });
+
+    const notifications = new MockNotificationAdapter();
+    const orchestrator = new OpsBrainWorkflowOrchestrator({
+      client: mockClient,
+      extractor: new MockExtractionAdapter(sampleLuminaExtractionResult),
+      teamDirectory: luminaTeamDirectory,
+      projectDirectory: luminaProjectDirectory,
+      authenticator,
+      notificationService: notifications,
+    });
+
+    // Run without auto-approval
+    const result = await orchestrator.runWorkflow({
+      directMeetingInput: sampleLuminaMeetingInput,
+      dryRun: true,
+      autoActivateForDemo: false,
+    });
+
+    // Notifications must be strictly 0 because tasks are not approved/activated
+    expect(notifications.dispatched).toHaveLength(0);
+    expect(result.notifications?.dispatchedCount).toBe(0);
+    expect(result.events.some((e) => e.stage === "NOTIFICATION" && e.status === "SKIPPED")).toBe(true);
+  });
+
+  it("12. handles notification adapter failures gracefully without corrupting workflow result", async () => {
+    const mockClient = new NotionApiClient({
+      apiKey: "secret_test_token",
+      fetchFn: vi.fn(async () => new Response(JSON.stringify(createSampleTaskPage({ status: "Approved", execStatus: "In Progress" })), { status: 200 })) as any,
+    });
+
+    const notifications = new MockNotificationAdapter();
+    notifications.shouldFail = true; // Simulates network failure during notification dispatch
+
+    const orchestrator = new OpsBrainWorkflowOrchestrator({
+      client: mockClient,
+      extractor: new MockExtractionAdapter(sampleLuminaExtractionResult),
+      teamDirectory: luminaTeamDirectory,
+      projectDirectory: luminaProjectDirectory,
+      authenticator,
+      notificationService: notifications,
+    });
+
+    const result = await orchestrator.runWorkflow({
+      directMeetingInput: sampleLuminaMeetingInput,
+      dryRun: true,
+      autoApproveForDemo: { actorId: "usr-maya", actorName: "Maya Patel" },
+      autoActivateForDemo: true,
+      notifyActivated: true,
+    });
+
+    // Workflow still succeeded; notifications reported failure
+    expect(result.status).toBe("COMPLETED");
+    expect(result.notifications?.dispatchedCount).toBe(0);
+    expect(result.notifications?.results[0].success).toBe(false);
+  });
+});
