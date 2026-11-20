@@ -10,11 +10,12 @@ import { NotionProposalSerializer } from "../integrations/notion/proposal-serial
 import { TasksSchemaInspector } from "../integrations/notion/schema-mapper.js";
 import { StateTransitionEngine } from "../engine/state-transition-engine.js";
 import { computeCanonicalProposalHash } from "../engine/canonical-hash.js";
-import type {
-  ActorAuthenticator,
-  AuthenticatedActor,
-  UntrustedActorContext,
-  TransitionResult,
+import {
+  DisabledProductionAuthenticator,
+  type ActorAuthenticator,
+  type AuthenticatedActor,
+  type UntrustedActorContext,
+  type TransitionResult,
 } from "../engine/types.js";
 import type {
   NotificationService,
@@ -26,6 +27,10 @@ import type {
   WorkflowRunInput,
   WorkflowRunResult,
   WorkflowStageEvent,
+  HumanApprovalInput,
+  HumanRejectionInput,
+  TaskActivationInput,
+  TaskActivationResult,
 } from "./types.js";
 import type {
   TasksPropertyMappingConfig,
@@ -79,8 +84,9 @@ export class OpsBrainWorkflowOrchestrator {
   private readonly projectDirectory: Project[];
   private readonly defaultTasksDatabaseId?: string;
   private readonly schemaMappingConfig: TasksPropertyMappingConfig;
-  private readonly authenticator?: ActorAuthenticator;
+  private readonly authenticator: ActorAuthenticator;
   private readonly notificationService: NotificationService;
+  private readonly stateEngine: StateTransitionEngine;
 
   // Ingestion cache to prevent unnecessary reprocessing of identical meeting content
   private readonly processedMeetingCache = new Map<string, { contentHash: string; version: number; lastProcessedAt: string }>();
@@ -104,8 +110,29 @@ export class OpsBrainWorkflowOrchestrator {
     this.projectDirectory = options.projectDirectory;
     this.defaultTasksDatabaseId = options.tasksDatabaseId;
     this.schemaMappingConfig = options.schemaMappingConfig ?? {};
-    this.authenticator = options.authenticator;
+    this.authenticator = options.authenticator ?? new DisabledProductionAuthenticator();
     this.notificationService = options.notificationService ?? new ConsoleNotificationAdapter(() => {});
+
+    const defaultSchemaMapping: ResolvedTasksSchemaMapping = {
+      isValid: true,
+      dataSourceId: this.defaultTasksDatabaseId ?? "ds-tasks-default",
+      databaseId: this.defaultTasksDatabaseId ?? "db-tasks-default",
+      mappedFields: {
+        title: { propertyName: "Task Name", propertyType: "title" },
+        reviewStatus: { propertyName: "Review Status", propertyType: "status" },
+        executionStatus: { propertyName: "Execution Status", propertyType: "status" },
+        proposalVersion: { propertyName: "Proposal Version", propertyType: "number" },
+        proposalHash: { propertyName: "Proposal Hash", propertyType: "rich_text" },
+      },
+      unsupportedFields: [],
+      missingRequiredFields: [],
+      diagnostics: [],
+    };
+    this.stateEngine = new StateTransitionEngine({
+      client: this.client,
+      authenticator: this.authenticator,
+      schemaMapping: defaultSchemaMapping,
+    });
   }
 
   /**
@@ -366,29 +393,17 @@ export class OpsBrainWorkflowOrchestrator {
       }
     }
 
-    if (input.autoApproveForDemo && this.authenticator) {
-      recordEvent("HUMAN_APPROVAL", "STARTED", `Simulating human approval for ready proposals by ${input.autoApproveForDemo.actorName}`);
-      const defaultSchemaMapping: ResolvedTasksSchemaMapping = {
-        isValid: true,
-        dataSourceId: targetDbId ?? "ds-tasks-default",
-        databaseId: targetDbId ?? "db-tasks-default",
-        mappedFields: {
-          title: { propertyName: "Task Name", propertyType: "title" },
-          reviewStatus: { propertyName: "Review Status", propertyType: "status" },
-          executionStatus: { propertyName: "Execution Status", propertyType: "status" },
-          proposalVersion: { propertyName: "Proposal Version", propertyType: "number" },
-          proposalHash: { propertyName: "Proposal Hash", propertyType: "rich_text" },
-        },
-        unsupportedFields: [],
-        missingRequiredFields: [],
-        diagnostics: [],
-      };
-      const engine = new StateTransitionEngine({
-        client: this.client,
-        authenticator: this.authenticator,
-        schemaMapping: defaultSchemaMapping,
+    const allowDemoApproval = Boolean(input.simulationMode && input.autoApproveForDemo);
+    if (input.autoApproveForDemo && !input.simulationMode) {
+      diagnostics.push({
+        stage: "HUMAN_APPROVAL",
+        level: "WARNING",
+        message: "autoApproveForDemo was ignored because simulationMode is false or omitted. Production execution requires explicit human review and approval via approveProposal().",
       });
+    }
 
+    if (allowDemoApproval && input.autoApproveForDemo) {
+      recordEvent("HUMAN_APPROVAL", "STARTED", `Simulating human approval for ready proposals by ${input.autoApproveForDemo.actorName}`);
       const transitionResults: TransitionResult[] = [];
       let approvedCount = 0;
       let rejectedCount = 0;
@@ -411,13 +426,12 @@ export class OpsBrainWorkflowOrchestrator {
         });
 
         try {
-          const res = await engine.processApproval({
+          const res = await this.approveProposal({
             proposalId: proposal.id,
             meetingId: meetingInput.id,
             pageId,
             expectedVersion: sourceVersion,
             expectedHash: canonicalHash,
-            action: "APPROVE",
             actorContext: {
               actorId: input.autoApproveForDemo.actorId,
               signature: input.autoApproveForDemo.signature,
@@ -446,7 +460,7 @@ export class OpsBrainWorkflowOrchestrator {
 
       recordEvent("HUMAN_APPROVAL", "COMPLETED", `Approval simulation completed: ${approvedCount} approved, ${rejectedCount} rejected`);
     } else {
-      recordEvent("HUMAN_APPROVAL", "SKIPPED", "Awaiting human review in Notion (no auto-approval specified)");
+      recordEvent("HUMAN_APPROVAL", "SKIPPED", "Awaiting human review in Notion (no auto-approval specified or simulationMode disabled)");
       approvalResult = {
         attempted: false,
         approvedCount: 0,
@@ -459,29 +473,17 @@ export class OpsBrainWorkflowOrchestrator {
     let activationResult: WorkflowRunResult["activation"];
     const activatedProposals: TaskProposal[] = [];
 
-    if (input.autoActivateForDemo && approvedProposals.length > 0 && this.authenticator) {
-      recordEvent("TASK_ACTIVATION", "STARTED", `Activating ${approvedProposals.length} approved tasks`);
-      const defaultSchemaMapping: ResolvedTasksSchemaMapping = {
-        isValid: true,
-        dataSourceId: targetDbId ?? "ds-tasks-default",
-        databaseId: targetDbId ?? "db-tasks-default",
-        mappedFields: {
-          title: { propertyName: "Task Name", propertyType: "title" },
-          reviewStatus: { propertyName: "Review Status", propertyType: "status" },
-          executionStatus: { propertyName: "Execution Status", propertyType: "status" },
-          proposalVersion: { propertyName: "Proposal Version", propertyType: "number" },
-          proposalHash: { propertyName: "Proposal Hash", propertyType: "rich_text" },
-        },
-        unsupportedFields: [],
-        missingRequiredFields: [],
-        diagnostics: [],
-      };
-      const engine = new StateTransitionEngine({
-        client: this.client,
-        authenticator: this.authenticator,
-        schemaMapping: defaultSchemaMapping,
+    const allowDemoActivation = Boolean(input.simulationMode && input.autoActivateForDemo && approvedProposals.length > 0);
+    if (input.autoActivateForDemo && !input.simulationMode) {
+      diagnostics.push({
+        stage: "TASK_ACTIVATION",
+        level: "WARNING",
+        message: "autoActivateForDemo was ignored because simulationMode is false or omitted. Production execution requires explicit activation via activateTask().",
       });
+    }
 
+    if (allowDemoActivation && approvedProposals.length > 0) {
+      recordEvent("TASK_ACTIVATION", "STARTED", `Activating ${approvedProposals.length} approved tasks`);
       const activationResults: TransitionResult[] = [];
       let activatedCount = 0;
 
@@ -493,7 +495,7 @@ export class OpsBrainWorkflowOrchestrator {
         });
 
         try {
-          const res = await engine.activateTask({
+          const { transitionResult: res } = await this.activateTask({
             proposalId: proposal.id,
             meetingId: meetingInput.id,
             pageId,
@@ -502,6 +504,7 @@ export class OpsBrainWorkflowOrchestrator {
             actorContext: {
               actorId: input.autoApproveForDemo?.actorId ?? "admin",
             },
+            notifyAssignee: false, // Orchestrator handles batch notifications in Stage 6
           });
 
           activationResults.push(res);
@@ -564,7 +567,7 @@ export class OpsBrainWorkflowOrchestrator {
         const pageId = proposalPageMap.get(p.id) ?? `page-${p.id.toLowerCase()}`;
 
         // Safety Invariant 3: Live Notion page state verification (when page exists and not pure dry run)
-        if (!input.dryRun && !input.simulationMode && pageId && !pageId.startsWith("sim-")) {
+        if (!input.dryRun && pageId && !pageId.startsWith("sim-")) {
           try {
             const livePage = await this.client.getPage(pageId);
             const liveProps = livePage.properties ?? {};
@@ -759,6 +762,127 @@ export class OpsBrainWorkflowOrchestrator {
         completedAt: new Date().toISOString(),
         durationMs: Date.now() - startTimeMs,
       },
+    };
+  }
+
+  /**
+   * Explicit public human approval entry point.
+   * Invoked when an authenticated reviewer approves a proposed task in Notion or via ops action.
+   */
+  async approveProposal(request: HumanApprovalInput): Promise<TransitionResult> {
+    return this.stateEngine.processApproval({
+      proposalId: request.proposalId,
+      meetingId: request.meetingId,
+      pageId: request.pageId,
+      expectedVersion: request.expectedVersion,
+      expectedHash: request.expectedHash,
+      action: "APPROVE",
+      actorContext: request.actorContext,
+    });
+  }
+
+  /**
+   * Explicit public human rejection entry point.
+   * Invoked when an authenticated reviewer rejects a proposed task.
+   */
+  async rejectProposal(request: HumanRejectionInput): Promise<TransitionResult> {
+    return this.stateEngine.processApproval({
+      proposalId: request.proposalId,
+      meetingId: request.meetingId,
+      pageId: request.pageId,
+      expectedVersion: request.expectedVersion,
+      expectedHash: request.expectedHash,
+      action: "REJECT",
+      actorContext: request.actorContext,
+      rejectionReason: request.rejectionReason,
+    });
+  }
+
+  /**
+   * Explicit public task activation entry point.
+   * Invoked after approval to move a task to ACTIVE (Execution Status -> In Progress)
+   * and optionally notify the assigned teammate.
+   */
+  async activateTask(request: TaskActivationInput): Promise<TaskActivationResult> {
+    const transitionResult = await this.stateEngine.activateTask({
+      proposalId: request.proposalId,
+      meetingId: request.meetingId,
+      pageId: request.pageId,
+      expectedVersion: request.expectedVersion,
+      expectedHash: request.expectedHash,
+      actorContext: request.actorContext,
+    });
+
+    if (!transitionResult.success || transitionResult.newState !== "ACTIVE") {
+      return { transitionResult };
+    }
+
+    if (!request.notifyAssignee || !request.proposal) {
+      return { transitionResult };
+    }
+
+    const proposal = request.proposal;
+    if (proposal.owner.status !== "RESOLVED" || !proposal.owner.resolvedMemberId) {
+      return {
+        transitionResult,
+        notificationResult: {
+          success: false,
+          channel: "LOG",
+          recipient: proposal.owner.rawMention ?? "unassigned",
+          deliveredAt: new Date().toISOString(),
+          statusMessage: "Notification suppressed: unassigned or ambiguous owner.",
+          error: "UNRESOLVED_ASSIGNEE: Proposal has unassigned or ambiguous owner; notification suppressed.",
+        },
+      };
+    }
+
+    const deduplicationKey = `${request.meetingId}:${request.proposalId}:v${request.expectedVersion}:ACTIVE`;
+    if (this.dispatchedNotificationRegistry.has(deduplicationKey)) {
+      return {
+        transitionResult,
+        notificationResult: {
+          success: true,
+          channel: "LOG",
+          recipient: proposal.owner.resolvedMemberId ?? "unknown",
+          deliveredAt: new Date().toISOString(),
+          statusMessage: "DUPLICATE_SUPPRESSED: Notification already dispatched in prior run.",
+        },
+      };
+    }
+
+    const cleanPageId = request.pageId.replace(/-/g, "");
+    const notionPageUrl = `https://www.notion.so/${cleanPageId}`;
+    const assignedMember = proposal.owner.resolvedMemberId
+      ? this.teamDirectory.find((m) => m.id === proposal.owner.resolvedMemberId)
+      : undefined;
+    const projectEntry = proposal.project.resolvedProjectId
+      ? this.projectDirectory.find((proj) => proj.id === proposal.project.resolvedProjectId)
+      : undefined;
+
+    const payload: TaskNotificationPayload = {
+      taskId: proposal.id,
+      title: proposal.title,
+      assignedTeammateId: proposal.owner.resolvedMemberId,
+      assignedTeammateName: assignedMember?.name ?? proposal.owner.rawMention,
+      dueDate: proposal.dueDate.resolvedDate,
+      projectId: proposal.project.resolvedProjectId,
+      projectName: projectEntry?.name ?? proposal.project.rawMention,
+      evidenceQuote: proposal.evidence.sourceQuote,
+      reasonCreated: `Approved and activated task from meeting "${request.meetingId}"`,
+      notionPageUrl,
+      proposalVersion: request.expectedVersion,
+      meetingId: request.meetingId,
+      meetingTitle: `Meeting ${request.meetingId}`,
+    };
+
+    const [notifRes] = await this.notificationService.sendBatchNotifications([payload]);
+    if (notifRes?.success) {
+      this.dispatchedNotificationRegistry.add(deduplicationKey);
+    }
+
+    return {
+      transitionResult,
+      notificationResult: notifRes,
     };
   }
 }

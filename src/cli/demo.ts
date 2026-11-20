@@ -174,9 +174,9 @@ async function runDemo() {
 
   if (result.writeBack) {
     console.log("--------------------------------------------------------------------------------");
-    console.log(">> STAGE 4: NOTION WRITE-BACK PREVIEW");
+    console.log(">> STAGE 4: [SIMULATION] NOTION WRITE-BACK PREVIEW");
     console.log("--------------------------------------------------------------------------------");
-    console.log(`Tasks Database: ${result.writeBack.databaseId}`);
+    console.log(`Tasks Database:    ${result.writeBack.databaseId}`);
     console.log(`Proposals Created: ${result.writeBack.created}`);
     result.writeBack.proposals.forEach((p) => {
       console.log(`  - [${p.proposalId}] -> ${p.pageUrl} (status: ${p.status})`);
@@ -186,7 +186,7 @@ async function runDemo() {
 
   if (result.approval) {
     console.log("--------------------------------------------------------------------------------");
-    console.log(">> STAGE 5: HUMAN APPROVAL SIMULATION");
+    console.log(">> STAGE 5: [SIMULATION] HUMAN APPROVAL SIMULATION");
     console.log("--------------------------------------------------------------------------------");
     console.log(`Authorized Reviewer: Maya Patel (usr-maya)`);
     console.log(`Approved Proposals:  ${result.approval.approvedCount}`);
@@ -199,7 +199,7 @@ async function runDemo() {
 
   if (result.activation) {
     console.log("--------------------------------------------------------------------------------");
-    console.log(">> STAGE 6: SEPARATE TASK ACTIVATION");
+    console.log(">> STAGE 6: [SIMULATION] SEPARATE TASK ACTIVATION");
     console.log("--------------------------------------------------------------------------------");
     console.log(`Activated Tasks: ${result.activation.activatedCount}`);
     result.activation.results.forEach((r) => {
@@ -210,7 +210,7 @@ async function runDemo() {
 
   if (result.notifications) {
     console.log("--------------------------------------------------------------------------------");
-    console.log(">> STAGE 7: NOTIFICATION DISPATCH (ACTIVATED TASKS ONLY)");
+    console.log(">> STAGE 7: [SIMULATION] NOTIFICATION DISPATCH (ACTIVATED TASKS ONLY)");
     console.log("--------------------------------------------------------------------------------");
     console.log(`Dispatched Notifications: ${result.notifications.dispatchedCount}`);
     if (deliveredNotificationCards.length > 0) {
@@ -220,8 +220,18 @@ async function runDemo() {
         console.log();
       });
     }
-    console.log("(Note: Unapproved and ambiguous proposals were safely suppressed from notification.)\n");
+    console.log("(Note: Unapproved, rejected, and ambiguous proposals were safely suppressed from notification.)\n");
   }
+
+  console.log("--------------------------------------------------------------------------------");
+  console.log("[AUDIT NOTICE] SIMULATION & HUMAN-IN-THE-LOOP SAFETY GUARANTEE:");
+  console.log(" - This run executed in explicit SIMULATION MODE (simulationMode: true, dryRun: true).");
+  console.log(" - In production, normal meeting ingestion STOPS after writing task proposals to Notion");
+  console.log("   with status 'Ready for Approval'.");
+  console.log(" - Tasks can NEVER be auto-approved or activated without explicit human actions.");
+  console.log(" - Notifications are strictly blocked until both human approval and activation complete.");
+  console.log(" - No real Notion pages were mutated and no real Slack messages were sent.");
+  console.log("--------------------------------------------------------------------------------\n");
 
   console.log("================================================================================");
   console.log("                 DEMONSTRATION COMPLETED SUCCESSFULLY                           ");

@@ -2,8 +2,37 @@ import type { MeetingInput } from "../contracts/input.js";
 import type { TaskProposal } from "../contracts/task-proposal.js";
 import type { DependencyGraphResult } from "../graph/types.js";
 import type { ProposalWriteResult } from "../integrations/notion/types.js";
-import type { TransitionResult } from "../engine/types.js";
+import type { TransitionResult, UntrustedActorContext } from "../engine/types.js";
 import type { NotificationResult } from "../notifications/types.js";
+
+export interface HumanApprovalInput {
+  proposalId: string;
+  meetingId: string;
+  pageId: string;
+  expectedVersion: number;
+  expectedHash: string;
+  actorContext: UntrustedActorContext;
+}
+
+export interface HumanRejectionInput extends HumanApprovalInput {
+  rejectionReason?: string;
+}
+
+export interface TaskActivationInput {
+  proposalId: string;
+  meetingId: string;
+  pageId: string;
+  expectedVersion: number;
+  expectedHash: string;
+  actorContext: UntrustedActorContext;
+  notifyAssignee?: boolean;
+  proposal?: TaskProposal;
+}
+
+export interface TaskActivationResult {
+  transitionResult: TransitionResult;
+  notificationResult?: NotificationResult;
+}
 
 export type WorkflowStage =
   | "INGESTION"

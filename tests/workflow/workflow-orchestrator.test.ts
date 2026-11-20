@@ -3,6 +3,7 @@ import { NotionApiClient, NotionApiError } from "../../src/integrations/notion/c
 import { MockExtractionAdapter } from "../../src/pipeline/mock-adapter.js";
 import { OpsBrainWorkflowOrchestrator } from "../../src/workflow/orchestrator.js";
 import { MockNotificationAdapter, SlackNotificationAdapter } from "../../src/notifications/notification-service.js";
+import { computeCanonicalProposalHash } from "../../src/engine/canonical-hash.js";
 import type { RawExtractionResult } from "../../src/contracts/index.js";
 import {
   luminaTeamDirectory,
@@ -117,6 +118,7 @@ describe("OpsBrainWorkflowOrchestrator (Milestone 7.4)", () => {
       directMeetingInput: sampleLuminaMeetingInput,
       tasksDatabaseId: "db-tasks-101",
       dryRun: true, // Use simulated preview write
+      simulationMode: true,
       autoApproveForDemo: {
         actorId: "usr-maya",
         actorName: "Maya Patel",
@@ -549,6 +551,7 @@ describe("OpsBrainWorkflowOrchestrator (Milestone 7.4)", () => {
     const result = await orchestrator.runWorkflow({
       directMeetingInput: sampleLuminaMeetingInput,
       dryRun: true,
+      simulationMode: true,
       autoApproveForDemo: { actorId: "usr-maya", actorName: "Maya Patel" },
       autoActivateForDemo: true,
       notifyActivated: true,
@@ -579,6 +582,7 @@ describe("OpsBrainWorkflowOrchestrator (Milestone 7.4)", () => {
     const result = await orchestrator.runWorkflow({
       directMeetingInput: sampleLuminaMeetingInput,
       dryRun: true,
+      simulationMode: true,
       autoApproveForDemo: { actorId: "usr-maya", actorName: "Maya Patel" },
       autoActivateForDemo: false, // Explicitly approval only
       notifyActivated: true,
@@ -628,6 +632,7 @@ describe("OpsBrainWorkflowOrchestrator (Milestone 7.4)", () => {
     const result = await orchestrator.runWorkflow({
       directMeetingInput: sampleLuminaMeetingInput,
       dryRun: true,
+      simulationMode: true,
       autoApproveForDemo: { actorId: "usr-maya", actorName: "Maya Patel" },
       autoActivateForDemo: true,
       notifyActivated: true,
@@ -689,6 +694,7 @@ describe("OpsBrainWorkflowOrchestrator (Milestone 7.4)", () => {
     const result1 = await orchestrator.runWorkflow({
       directMeetingInput: sampleLuminaMeetingInput,
       dryRun: true,
+      simulationMode: true,
       autoApproveForDemo: { actorId: "usr-maya", actorName: "Maya Patel" },
       autoActivateForDemo: true,
       notifyActivated: true,
@@ -702,6 +708,7 @@ describe("OpsBrainWorkflowOrchestrator (Milestone 7.4)", () => {
     const result2 = await orchestrator.runWorkflow({
       directMeetingInput: sampleLuminaMeetingInput,
       dryRun: true,
+      simulationMode: true,
       autoApproveForDemo: { actorId: "usr-maya", actorName: "Maya Patel" },
       autoActivateForDemo: true,
       notifyActivated: true,
@@ -732,6 +739,7 @@ describe("OpsBrainWorkflowOrchestrator (Milestone 7.4)", () => {
     const result = await orchestrator.runWorkflow({
       directMeetingInput: sampleLuminaMeetingInput,
       dryRun: true,
+      simulationMode: true,
       autoApproveForDemo: { actorId: "usr-maya", actorName: "Maya Patel" },
       autoActivateForDemo: true,
       notifyActivated: true,
@@ -823,6 +831,7 @@ describe("OpsBrainWorkflowOrchestrator (Milestone 7.4)", () => {
       directMeetingInput: sampleLuminaMeetingInput,
       tasksDatabaseId: "db-tasks-101",
       dryRun: false, // Live verification path
+      simulationMode: true,
       autoApproveForDemo: { actorId: "usr-maya", actorName: "Maya Patel" },
       autoActivateForDemo: true,
       notifyActivated: true,
@@ -854,5 +863,340 @@ describe("OpsBrainWorkflowOrchestrator (Milestone 7.4)", () => {
     expect(res.success).toBe(false);
     expect(res.error).toContain("UNRESOLVED_ASSIGNEE");
     expect(res.statusMessage).toContain("lacks a resolved assignee ID");
+  });
+
+  it("19. (Milestone 7.4.2) normal runWorkflow without demo options writes proposals and stops without approval, activation, or notification", async () => {
+    const mockClient = new NotionApiClient({
+      apiKey: "secret_test_token",
+      fetchFn: vi.fn(async () => new Response(JSON.stringify(createSampleTaskPage()), { status: 200 })) as any,
+    });
+
+    const notifications = new MockNotificationAdapter();
+    const orchestrator = new OpsBrainWorkflowOrchestrator({
+      client: mockClient,
+      extractor: new MockExtractionAdapter(sampleLuminaExtractionResult),
+      teamDirectory: luminaTeamDirectory,
+      projectDirectory: luminaProjectDirectory,
+      authenticator,
+      notificationService: notifications,
+    });
+
+    // Normal ingestion execution triggered by a new meeting
+    const result = await orchestrator.runWorkflow({
+      directMeetingInput: sampleLuminaMeetingInput,
+      dryRun: true,
+    });
+
+    // Extraction & write-back preview completed successfully
+    expect(result.status).toBe("COMPLETED");
+    expect(result.extraction.totalProposals).toBe(5);
+    expect(result.extraction.readyForApproval).toBe(3);
+    expect(result.writeBack?.created).toBe(5);
+
+    // Critical Invariant: Workflow STOPS after write-back
+    expect(result.approval?.attempted).toBe(false);
+    expect(result.approval?.approvedCount).toBe(0);
+    expect(result.approval?.results).toHaveLength(0);
+
+    expect(result.activation?.attempted).toBe(false);
+    expect(result.activation?.activatedCount).toBe(0);
+    expect(result.activation?.results).toHaveLength(0);
+
+    expect(result.notifications?.attempted).toBe(false);
+    expect(result.notifications?.dispatchedCount).toBe(0);
+    expect(notifications.dispatched).toHaveLength(0);
+
+    // Events verify stages 4, 5, 6 were explicitly SKIPPED
+    expect(result.events.find((e) => e.stage === "HUMAN_APPROVAL")?.status).toBe("SKIPPED");
+    expect(result.events.find((e) => e.stage === "TASK_ACTIVATION")?.status).toBe("SKIPPED");
+    expect(result.events.find((e) => e.stage === "NOTIFICATION")?.status).toBe("SKIPPED");
+  });
+
+  it("20. (Milestone 7.4.2) fails closed: autoApproveForDemo and autoActivateForDemo are safely ignored when simulationMode is false or omitted", async () => {
+    const mockClient = new NotionApiClient({
+      apiKey: "secret_test_token",
+      fetchFn: vi.fn(async () => new Response(JSON.stringify(createSampleTaskPage()), { status: 200 })) as any,
+    });
+
+    const notifications = new MockNotificationAdapter();
+    const orchestrator = new OpsBrainWorkflowOrchestrator({
+      client: mockClient,
+      extractor: new MockExtractionAdapter(sampleLuminaExtractionResult),
+      teamDirectory: luminaTeamDirectory,
+      projectDirectory: luminaProjectDirectory,
+      authenticator,
+      notificationService: notifications,
+    });
+
+    // Attempting to inject demo approval/activation without simulationMode
+    const result = await orchestrator.runWorkflow({
+      directMeetingInput: sampleLuminaMeetingInput,
+      dryRun: true,
+      simulationMode: false, // explicitly false
+      autoApproveForDemo: { actorId: "usr-maya", actorName: "Maya Patel" },
+      autoActivateForDemo: true,
+      notifyActivated: true,
+    });
+
+    // Both demo options must be safely ignored
+    expect(result.approval?.attempted).toBe(false);
+    expect(result.approval?.approvedCount).toBe(0);
+    expect(result.activation?.attempted).toBe(false);
+    expect(result.activation?.activatedCount).toBe(0);
+    expect(notifications.dispatched).toHaveLength(0);
+
+    // Diagnostics must alert that demo flags were ignored
+    expect(result.diagnostics.some((d) => d.message.includes("autoApproveForDemo was ignored because simulationMode is false"))).toBe(true);
+    expect(result.diagnostics.some((d) => d.message.includes("autoActivateForDemo was ignored because simulationMode is false"))).toBe(true);
+  });
+
+  it("21. (Milestone 7.4.2) explicit orchestrator.approveProposal with unauthenticated or unauthorized actor fails closed", async () => {
+    const mockClient = new NotionApiClient({
+      apiKey: "secret_test_token",
+      fetchFn: vi.fn(async () => new Response(JSON.stringify(createSampleTaskPage()), { status: 200 })) as any,
+    });
+
+    // Orchestrator without configured authenticator defaults to DisabledProductionAuthenticator
+    const orchestratorUnauth = new OpsBrainWorkflowOrchestrator({
+      client: mockClient,
+      extractor: new MockExtractionAdapter(sampleLuminaExtractionResult),
+      teamDirectory: luminaTeamDirectory,
+      projectDirectory: luminaProjectDirectory,
+    });
+
+    const resUnauth = await orchestratorUnauth.approveProposal({
+      proposalId: "TASK-001",
+      meetingId: "meet-1",
+      pageId: "page-1",
+      expectedVersion: 1,
+      expectedHash: "hash-123",
+      actorContext: { actorId: "" },
+    });
+
+    expect(resUnauth.success).toBe(false);
+    expect(resUnauth.error).toContain("Approval request lacks an authenticated human actor identity");
+
+    // With authenticator but unauthorized actor
+    const orchestratorAuth = new OpsBrainWorkflowOrchestrator({
+      client: mockClient,
+      extractor: new MockExtractionAdapter(sampleLuminaExtractionResult),
+      teamDirectory: luminaTeamDirectory,
+      projectDirectory: luminaProjectDirectory,
+      authenticator,
+    });
+
+    const resUnauthorized = await orchestratorAuth.approveProposal({
+      proposalId: "TASK-001",
+      meetingId: "meet-1",
+      pageId: "page-1",
+      expectedVersion: 1,
+      expectedHash: "hash-123",
+      actorContext: { actorId: "usr-stranger" },
+    });
+
+    expect(resUnauthorized.success).toBe(false);
+    expect(resUnauthorized.error).toContain("is not an authorized reviewer");
+  });
+
+  it("22. (Milestone 7.4.2) explicit orchestrator.activateTask with unauthenticated actor fails closed", async () => {
+    const mockClient = new NotionApiClient({
+      apiKey: "secret_test_token",
+      fetchFn: vi.fn(async () => new Response(JSON.stringify(createSampleTaskPage({ status: "Approved" })), { status: 200 })) as any,
+    });
+
+    const orchestratorUnauth = new OpsBrainWorkflowOrchestrator({
+      client: mockClient,
+      extractor: new MockExtractionAdapter(sampleLuminaExtractionResult),
+      teamDirectory: luminaTeamDirectory,
+      projectDirectory: luminaProjectDirectory,
+    });
+
+    const res = await orchestratorUnauth.activateTask({
+      proposalId: "TASK-001",
+      meetingId: "meet-1",
+      pageId: "page-1",
+      expectedVersion: 1,
+      expectedHash: "hash-123",
+      actorContext: { actorId: "" },
+    });
+
+    expect(res.transitionResult.success).toBe(false);
+    expect(res.transitionResult.error).toContain("Activation request lacks an authenticated human actor identity");
+    expect(res.notificationResult).toBeUndefined();
+  });
+
+  it("23. (Milestone 7.4.2) complete manual human-in-the-loop lifecycle: normal ingestion -> approveProposal -> activateTask -> notification", async () => {
+    const pageStateMap = new Map<string, { reviewStatus: string; execStatus: string }>();
+    let dynamicHash = "test-canonical-hash";
+
+    const mockClient = new NotionApiClient({
+      apiKey: "secret_test_token",
+      fetchFn: vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+        const urlStr = url.toString();
+        const pageIdMatch = urlStr.match(/pages\/([^/?]+)/);
+        const pageId = pageIdMatch ? pageIdMatch[1] : "page-task-1";
+        if (!pageStateMap.has(pageId)) {
+          pageStateMap.set(pageId, { reviewStatus: "Ready for Approval", execStatus: "Not Started" });
+        }
+        const state = pageStateMap.get(pageId)!;
+
+        if (init?.method === "PATCH") {
+          const body = init.body ? JSON.parse(init.body.toString()) : {};
+          if (body.properties?.["Review Status"]?.status?.name) {
+            state.reviewStatus = body.properties["Review Status"].status.name;
+          }
+          if (body.properties?.["Execution Status"]?.status?.name) {
+            state.execStatus = body.properties["Execution Status"].status.name;
+          }
+        }
+
+        return new Response(
+          JSON.stringify(createSampleTaskPage({
+            status: state.reviewStatus,
+            execStatus: state.execStatus,
+            hash: dynamicHash,
+          })),
+          { status: 200 }
+        );
+      }) as any,
+    });
+
+    const notifications = new MockNotificationAdapter();
+    const orchestrator = new OpsBrainWorkflowOrchestrator({
+      client: mockClient,
+      extractor: new MockExtractionAdapter(sampleLuminaExtractionResult),
+      teamDirectory: luminaTeamDirectory,
+      projectDirectory: luminaProjectDirectory,
+      authenticator,
+      notificationService: notifications,
+    });
+
+    // Step 1: Normal Ingestion Run (no demo auto-approval)
+    const runResult = await orchestrator.runWorkflow({
+      directMeetingInput: sampleLuminaMeetingInput,
+      dryRun: true,
+    });
+
+    expect(runResult.status).toBe("COMPLETED");
+    expect(runResult.approval?.attempted).toBe(false);
+    expect(notifications.dispatched).toHaveLength(0);
+
+    const task1 = runResult.extraction.proposals[0];
+    const canonicalHash = computeCanonicalProposalHash(task1, {
+      meetingId: sampleLuminaMeetingInput.id,
+      sourceVersion: 1,
+    });
+
+    // Update dynamic hash to match canonical hash for subsequent transitions
+    dynamicHash = canonicalHash;
+
+    // Step 2: Explicit Authenticated Human Approval
+    const apprResult = await orchestrator.approveProposal({
+      proposalId: task1.id,
+      meetingId: sampleLuminaMeetingInput.id,
+      pageId: "page-task-1",
+      expectedVersion: 1,
+      expectedHash: canonicalHash,
+      actorContext: { actorId: "usr-maya" },
+    });
+
+    expect(apprResult.success).toBe(true);
+    expect(apprResult.newState).toBe("APPROVED");
+    expect(notifications.dispatched).toHaveLength(0); // Still 0 notifications after approval!
+
+    // Step 3: Explicit Activation with Notification Request
+    const actResult = await orchestrator.activateTask({
+      proposalId: task1.id,
+      meetingId: sampleLuminaMeetingInput.id,
+      pageId: "page-task-1",
+      expectedVersion: 1,
+      expectedHash: canonicalHash,
+      actorContext: { actorId: "usr-maya" },
+      notifyAssignee: true,
+      proposal: task1,
+    });
+
+    expect(actResult.transitionResult.success).toBe(true);
+    expect(actResult.transitionResult.newState).toBe("ACTIVE");
+    expect(actResult.notificationResult?.success).toBe(true);
+
+    // Notification delivery verified strictly after activation
+    expect(notifications.dispatched).toHaveLength(1);
+    expect(notifications.dispatched[0].taskId).toBe(task1.id);
+    expect(notifications.dispatched[0].assignedTeammateId).toBe("usr-leo");
+  });
+
+  it("24. (Milestone 7.4.2) orchestrator.rejectProposal marks proposal as Rejected and blocks subsequent activation", async () => {
+    const pageStateMap = new Map<string, { reviewStatus: string; execStatus: string }>();
+
+    const mockClient = new NotionApiClient({
+      apiKey: "secret_test_token",
+      fetchFn: vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+        const pageIdMatch = url.toString().match(/pages\/([^/?]+)/);
+        const pageId = pageIdMatch ? pageIdMatch[1] : "page-task-1";
+        if (!pageStateMap.has(pageId)) {
+          pageStateMap.set(pageId, { reviewStatus: "Ready for Approval", execStatus: "Not Started" });
+        }
+        const state = pageStateMap.get(pageId)!;
+
+        if (init?.method === "PATCH") {
+          const body = init.body ? JSON.parse(init.body.toString()) : {};
+          if (body.properties?.["Review Status"]?.status?.name) {
+            state.reviewStatus = body.properties["Review Status"].status.name;
+          }
+          if (body.properties?.["Execution Status"]?.status?.name) {
+            state.execStatus = body.properties["Execution Status"].status.name;
+          }
+        }
+
+        return new Response(
+          JSON.stringify(createSampleTaskPage({
+            status: state.reviewStatus,
+            execStatus: state.execStatus,
+            hash: "hash-reject-test",
+          })),
+          { status: 200 }
+        );
+      }) as any,
+    });
+
+    const notifications = new MockNotificationAdapter();
+    const orchestrator = new OpsBrainWorkflowOrchestrator({
+      client: mockClient,
+      extractor: new MockExtractionAdapter(sampleLuminaExtractionResult),
+      teamDirectory: luminaTeamDirectory,
+      projectDirectory: luminaProjectDirectory,
+      authenticator,
+      notificationService: notifications,
+    });
+
+    // Human Rejection
+    const rejResult = await orchestrator.rejectProposal({
+      proposalId: "TASK-001",
+      meetingId: "meet-1",
+      pageId: "page-task-1",
+      expectedVersion: 1,
+      expectedHash: "hash-reject-test",
+      actorContext: { actorId: "usr-maya" },
+      rejectionReason: "Out of scope for Q4 roadmap",
+    });
+
+    expect(rejResult.success).toBe(true);
+    expect(rejResult.newState).toBe("REJECTED");
+
+    // Attempting activation on REJECTED proposal must fail
+    const actResult = await orchestrator.activateTask({
+      proposalId: "TASK-001",
+      meetingId: "meet-1",
+      pageId: "page-task-1",
+      expectedVersion: 1,
+      expectedHash: "hash-reject-test",
+      actorContext: { actorId: "usr-maya" },
+      notifyAssignee: true,
+    });
+
+    expect(actResult.transitionResult.success).toBe(false);
+    expect(actResult.transitionResult.error).toContain("Review status is 'REJECTED'");
+    expect(notifications.dispatched).toHaveLength(0);
   });
 });
