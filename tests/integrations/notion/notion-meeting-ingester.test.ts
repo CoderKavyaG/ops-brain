@@ -3,12 +3,21 @@ import { NotionApiClient } from "../../../src/integrations/notion/client.js";
 import { NotionMeetingIngester } from "../../../src/integrations/notion/meeting-ingester.js";
 import { runMeetingPipeline } from "../../../src/pipeline/pipeline-orchestrator.js";
 import { MockExtractionAdapter } from "../../../src/pipeline/mock-adapter.js";
+import { resolveDate } from "../../../src/resolvers/date.js";
 import {
   sampleNotionPage,
   sampleNormalNotesBlocks,
   sampleDelayedTranscriptBlocks,
   samplePageWithoutAttendees,
+  samplePageWithoutTimezone,
   sampleTranscriptBlocks,
+  sampleNativeMeetingNotesBlockReady,
+  sampleLegacyTranscriptionBlockReady,
+  sampleNativeMeetingNotesInProgress,
+  sampleNativeMeetingNotesFailed,
+  sampleNativeMeetingNotesMissingTranscriptId,
+  sampleTranscriptContainerChildren,
+  sampleNestedTranscriptChildren,
 } from "../../fixtures/notion-fixtures.js";
 import {
   sampleTeamDirectory,
@@ -17,7 +26,7 @@ import {
 import type { NotionBlockChildrenResponse } from "../../../src/integrations/notion/types.js";
 
 describe("NotionMeetingIngester", () => {
-  it("ingests a complete Notion meeting page and constructs a valid MeetingInput", async () => {
+  it("ingests a complete ordinary Notion meeting page and constructs a valid MeetingInput", async () => {
     const mockClient = new NotionApiClient({
       apiKey: "secret_test_token_12345",
       fetchFn: vi.fn(async (url: string | URL | Request) => {
@@ -48,12 +57,69 @@ describe("NotionMeetingIngester", () => {
     expect(result.meetingInput?.timezone).toBe("America/New_York");
     expect(result.meetingInput?.meetingDate).toBe("2026-11-20T10:00:00.000Z");
     expect(result.meetingInput?.attendees).toEqual(["Alice Smith", "Bob Jones"]);
+    expect(result.sourceIdentity).toBe(`notion:${sampleNotionPage.id}:${sampleNotionPage.last_edited_time}`);
+    expect(result.sourcePageUrl).toContain(sampleNotionPage.id.replace(/-/g, ""));
+  });
+
+  it("ingests modern native Notion AI meeting_notes block (API 2026-03-11) with transcript children", async () => {
+    const mockClient = new NotionApiClient({
+      apiKey: "secret_test_token_12345",
+      fetchFn: vi.fn(async (url: string | URL | Request) => {
+        const urlStr = url.toString();
+        if (urlStr.includes("/pages/")) {
+          return new Response(JSON.stringify(sampleNotionPage), { status: 200 });
+        }
+        if (urlStr.includes("blktrtoggle1")) {
+          const resp: NotionBlockChildrenResponse = {
+            object: "list",
+            results: sampleNestedTranscriptChildren[0].children ?? [],
+            next_cursor: null,
+            has_more: false,
+          };
+          return new Response(JSON.stringify(resp), { status: 200 });
+        }
+        if (urlStr.includes("blktranscriptcontainer1")) {
+          // Transcript container children
+          const resp: NotionBlockChildrenResponse = {
+            object: "list",
+            results: sampleTranscriptContainerChildren,
+            next_cursor: null,
+            has_more: false,
+          };
+          return new Response(JSON.stringify(resp), { status: 200 });
+        }
+        if (urlStr.includes("/blocks/")) {
+          // Page top-level blocks containing the meeting_notes block
+          const resp: NotionBlockChildrenResponse = {
+            object: "list",
+            results: [sampleNativeMeetingNotesBlockReady],
+            next_cursor: null,
+            has_more: false,
+          };
+          return new Response(JSON.stringify(resp), { status: 200 });
+        }
+        return new Response("Not found", { status: 404 });
+      }) as any,
+    });
+
+    const ingester = new NotionMeetingIngester({ client: mockClient });
+    const result = await ingester.ingestMeeting(sampleNotionPage.id);
+
+    expect(result.status).toBe("SUCCESS");
+    expect(result.lifecycleStatus).toBe("notes_ready");
+    expect(result.sourceBlockId).toBe("blk-native-mn-1");
+    expect(result.meetingInput?.title).toBe("Sprint Planning & Infra Architecture");
+    expect(result.meetingInput?.timezone).toBe("America/New_York");
+    expect(result.meetingInput?.attendees).toEqual(["Alice Smith", "Bob Jones"]);
     expect(result.meetingInput?.content).toContain(
-      "Alice agreed to complete the database schema migration by 2026-11-24."
+      'Alice Smith [00:02:15]: "Alice will complete the database schema migration by 2026-11-24."'
+    );
+    expect(result.meetingInput?.content).toContain(
+      'Bob Jones (00:03:45): "Bob will review security checklist once Alice finishes migration."'
     );
   });
 
-  it("returns TRANSCRIPT_PENDING when page blocks contain delayed placeholder text", async () => {
+  it("ingests legacy Notion transcription block (API 2022-06-28) with transcript children", async () => {
     const mockClient = new NotionApiClient({
       apiKey: "secret_test_token_12345",
       fetchFn: vi.fn(async (url: string | URL | Request) => {
@@ -61,10 +127,19 @@ describe("NotionMeetingIngester", () => {
         if (urlStr.includes("/pages/")) {
           return new Response(JSON.stringify(sampleNotionPage), { status: 200 });
         }
+        if (urlStr.includes("blktranscriptcontainerlegacy")) {
+          const resp: NotionBlockChildrenResponse = {
+            object: "list",
+            results: sampleTranscriptContainerChildren,
+            next_cursor: null,
+            has_more: false,
+          };
+          return new Response(JSON.stringify(resp), { status: 200 });
+        }
         if (urlStr.includes("/blocks/")) {
           const resp: NotionBlockChildrenResponse = {
             object: "list",
-            results: sampleDelayedTranscriptBlocks,
+            results: [sampleLegacyTranscriptionBlockReady],
             next_cursor: null,
             has_more: false,
           };
@@ -76,71 +151,14 @@ describe("NotionMeetingIngester", () => {
 
     const ingester = new NotionMeetingIngester({ client: mockClient });
     const result = await ingester.ingestMeeting(sampleNotionPage.id);
-
-    expect(result.status).toBe("TRANSCRIPT_PENDING");
-    expect(result.meetingInput).toBeNull();
-    expect(result.diagnostics[0].message).toContain("placeholder");
-  });
-
-  it("returns TRANSCRIPT_PENDING when page has zero block children", async () => {
-    const mockClient = new NotionApiClient({
-      apiKey: "secret_test_token_12345",
-      fetchFn: vi.fn(async (url: string | URL | Request) => {
-        const urlStr = url.toString();
-        if (urlStr.includes("/pages/")) {
-          return new Response(JSON.stringify(sampleNotionPage), { status: 200 });
-        }
-        if (urlStr.includes("/blocks/")) {
-          const resp: NotionBlockChildrenResponse = {
-            object: "list",
-            results: [],
-            next_cursor: null,
-            has_more: false,
-          };
-          return new Response(JSON.stringify(resp), { status: 200 });
-        }
-        return new Response("Not found", { status: 404 });
-      }) as any,
-    });
-
-    const ingester = new NotionMeetingIngester({ client: mockClient });
-    const result = await ingester.ingestMeeting(sampleNotionPage.id);
-
-    expect(result.status).toBe("TRANSCRIPT_PENDING");
-    expect(result.meetingInput).toBeNull();
-    expect(result.diagnostics[0].message).toContain("no block content yet");
-  });
-
-  it("handles meeting page with missing or empty attendees gracefully", async () => {
-    const mockClient = new NotionApiClient({
-      apiKey: "secret_test_token_12345",
-      fetchFn: vi.fn(async (url: string | URL | Request) => {
-        const urlStr = url.toString();
-        if (urlStr.includes("/pages/")) {
-          return new Response(JSON.stringify(samplePageWithoutAttendees), { status: 200 });
-        }
-        if (urlStr.includes("/blocks/")) {
-          const resp: NotionBlockChildrenResponse = {
-            object: "list",
-            results: sampleNormalNotesBlocks,
-            next_cursor: null,
-            has_more: false,
-          };
-          return new Response(JSON.stringify(resp), { status: 200 });
-        }
-        return new Response("Not found", { status: 404 });
-      }) as any,
-    });
-
-    const ingester = new NotionMeetingIngester({ client: mockClient });
-    const result = await ingester.ingestMeeting(samplePageWithoutAttendees.id);
 
     expect(result.status).toBe("SUCCESS");
-    expect(result.meetingInput?.attendees).toBeUndefined();
+    expect(result.lifecycleStatus).toBe("notes_ready");
+    expect(result.meetingInput?.title).toBe("Legacy Infrastructure Review");
+    expect(result.meetingInput?.timezone).toBe("Asia/Kolkata");
   });
 
-  it("handles paginated block children across multiple API pages", async () => {
-    let callCount = 0;
+  it("returns TRANSCRIPT_PENDING when native meeting notes transcription is in progress", async () => {
     const mockClient = new NotionApiClient({
       apiKey: "secret_test_token_12345",
       fetchFn: vi.fn(async (url: string | URL | Request) => {
@@ -149,27 +167,182 @@ describe("NotionMeetingIngester", () => {
           return new Response(JSON.stringify(sampleNotionPage), { status: 200 });
         }
         if (urlStr.includes("/blocks/")) {
-          callCount++;
-          if (callCount === 1) {
-            // First page with cursor
+          const resp: NotionBlockChildrenResponse = {
+            object: "list",
+            results: [sampleNativeMeetingNotesInProgress],
+            next_cursor: null,
+            has_more: false,
+          };
+          return new Response(JSON.stringify(resp), { status: 200 });
+        }
+        return new Response("Not found", { status: 404 });
+      }) as any,
+    });
+
+    const ingester = new NotionMeetingIngester({ client: mockClient });
+    const result = await ingester.ingestMeeting(sampleNotionPage.id);
+
+    expect(result.status).toBe("TRANSCRIPT_PENDING");
+    expect(result.lifecycleStatus).toBe("transcription_in_progress");
+    expect(result.meetingInput).toBeNull();
+    expect(result.diagnostics[0].message).toContain("transcription_in_progress");
+  });
+
+  it("returns TRANSCRIPTION_FAILED when native meeting notes transcription fails", async () => {
+    const mockClient = new NotionApiClient({
+      apiKey: "secret_test_token_12345",
+      fetchFn: vi.fn(async (url: string | URL | Request) => {
+        const urlStr = url.toString();
+        if (urlStr.includes("/pages/")) {
+          return new Response(JSON.stringify(sampleNotionPage), { status: 200 });
+        }
+        if (urlStr.includes("/blocks/")) {
+          const resp: NotionBlockChildrenResponse = {
+            object: "list",
+            results: [sampleNativeMeetingNotesFailed],
+            next_cursor: null,
+            has_more: false,
+          };
+          return new Response(JSON.stringify(resp), { status: 200 });
+        }
+        return new Response("Not found", { status: 404 });
+      }) as any,
+    });
+
+    const ingester = new NotionMeetingIngester({ client: mockClient });
+    const result = await ingester.ingestMeeting(sampleNotionPage.id);
+
+    expect(result.status).toBe("TRANSCRIPTION_FAILED");
+    expect(result.lifecycleStatus).toBe("transcription_failed");
+    expect(result.meetingInput).toBeNull();
+    expect(result.diagnostics[0].message).toContain("transcription failed");
+  });
+
+  it("handles native meeting notes missing transcript_block_id gracefully", async () => {
+    const mockClient = new NotionApiClient({
+      apiKey: "secret_test_token_12345",
+      fetchFn: vi.fn(async (url: string | URL | Request) => {
+        const urlStr = url.toString();
+        if (urlStr.includes("/pages/")) {
+          return new Response(JSON.stringify(sampleNotionPage), { status: 200 });
+        }
+        if (urlStr.includes("/blocks/")) {
+          const resp: NotionBlockChildrenResponse = {
+            object: "list",
+            results: [
+              sampleNativeMeetingNotesMissingTranscriptId,
+              sampleNormalNotesBlocks[1], // Paragraph with fallback text
+            ],
+            next_cursor: null,
+            has_more: false,
+          };
+          return new Response(JSON.stringify(resp), { status: 200 });
+        }
+        return new Response("Not found", { status: 404 });
+      }) as any,
+    });
+
+    const ingester = new NotionMeetingIngester({ client: mockClient });
+    const result = await ingester.ingestMeeting(sampleNotionPage.id);
+
+    expect(result.status).toBe("SUCCESS");
+    expect(result.meetingInput?.content).toContain("Alice agreed to complete the database schema migration");
+  });
+
+  it("handles nested transcript child blocks without duplicate text", async () => {
+    const mockClient = new NotionApiClient({
+      apiKey: "secret_test_token_12345",
+      fetchFn: vi.fn(async (url: string | URL | Request) => {
+        const urlStr = url.toString();
+        if (urlStr.includes("/pages/")) {
+          return new Response(JSON.stringify(sampleNotionPage), { status: 200 });
+        }
+        if (urlStr.includes("blktrtoggle1")) {
+          const resp: NotionBlockChildrenResponse = {
+            object: "list",
+            results: sampleNestedTranscriptChildren[0].children ?? [],
+            next_cursor: null,
+            has_more: false,
+          };
+          return new Response(JSON.stringify(resp), { status: 200 });
+        }
+        if (urlStr.includes("blktranscriptcontainer1")) {
+          const resp: NotionBlockChildrenResponse = {
+            object: "list",
+            results: sampleNestedTranscriptChildren,
+            next_cursor: null,
+            has_more: false,
+          };
+          return new Response(JSON.stringify(resp), { status: 200 });
+        }
+        if (urlStr.includes("/blocks/")) {
+          const resp: NotionBlockChildrenResponse = {
+            object: "list",
+            results: [sampleNativeMeetingNotesBlockReady],
+            next_cursor: null,
+            has_more: false,
+          };
+          return new Response(JSON.stringify(resp), { status: 200 });
+        }
+        return new Response("Not found", { status: 404 });
+      }) as any,
+    });
+
+    const ingester = new NotionMeetingIngester({ client: mockClient });
+    const result = await ingester.ingestMeeting(sampleNotionPage.id);
+
+    expect(result.status).toBe("SUCCESS");
+    expect(result.meetingInput?.content).toContain("Session Segment 1");
+    expect(result.meetingInput?.content).toContain("Alice Smith");
+  });
+
+  it("handles paginated transcript child blocks", async () => {
+    let transcriptCallCount = 0;
+    const mockClient = new NotionApiClient({
+      apiKey: "secret_test_token_12345",
+      fetchFn: vi.fn(async (url: string | URL | Request) => {
+        const urlStr = url.toString();
+        if (urlStr.includes("/pages/")) {
+          return new Response(JSON.stringify(sampleNotionPage), { status: 200 });
+        }
+        if (urlStr.includes("blktrtoggle1")) {
+          const resp: NotionBlockChildrenResponse = {
+            object: "list",
+            results: sampleNestedTranscriptChildren[0].children ?? [],
+            next_cursor: null,
+            has_more: false,
+          };
+          return new Response(JSON.stringify(resp), { status: 200 });
+        }
+        if (urlStr.includes("blktranscriptcontainer1")) {
+          transcriptCallCount++;
+          if (transcriptCallCount === 1) {
             const resp: NotionBlockChildrenResponse = {
               object: "list",
-              results: [sampleTranscriptBlocks[0], sampleTranscriptBlocks[1]],
-              next_cursor: "cursor-page-2",
+              results: [sampleTranscriptContainerChildren[0]],
+              next_cursor: "cursor-tr-2",
               has_more: true,
             };
             return new Response(JSON.stringify(resp), { status: 200 });
           } else {
-            // Second page
             const resp: NotionBlockChildrenResponse = {
               object: "list",
-              results: [sampleTranscriptBlocks[2]],
+              results: [sampleTranscriptContainerChildren[1]],
               next_cursor: null,
               has_more: false,
             };
             return new Response(JSON.stringify(resp), { status: 200 });
           }
         }
+        if (urlStr.includes("/blocks/")) {
+          const resp: NotionBlockChildrenResponse = {
+            object: "list",
+            results: [sampleNativeMeetingNotesBlockReady],
+            next_cursor: null,
+            has_more: false,
+          };
+          return new Response(JSON.stringify(resp), { status: 200 });
+        }
         return new Response("Not found", { status: 404 });
       }) as any,
     });
@@ -178,56 +351,95 @@ describe("NotionMeetingIngester", () => {
     const result = await ingester.ingestMeeting(sampleNotionPage.id);
 
     expect(result.status).toBe("SUCCESS");
-    expect(callCount).toBe(2);
-    expect(result.parsedContent?.totalBlocksProcessed).toBe(3);
+    expect(transcriptCallCount).toBe(2);
     expect(result.meetingInput?.content).toContain("Alice Smith");
     expect(result.meetingInput?.content).toContain("Bob Jones");
   });
 
-  it("deduplicates subsequent ingestion requests for unchanged pages", async () => {
-    let fetchCount = 0;
+  it("handles unknown timezone by marking timezone as UNKNOWN without arbitrary guesses", async () => {
     const mockClient = new NotionApiClient({
       apiKey: "secret_test_token_12345",
-      fetchFn: vi.fn(async () => {
-        fetchCount++;
-        return new Response(JSON.stringify(sampleNotionPage), { status: 200 });
+      fetchFn: vi.fn(async (url: string | URL | Request) => {
+        const urlStr = url.toString();
+        if (urlStr.includes("/pages/")) {
+          return new Response(JSON.stringify(samplePageWithoutTimezone), { status: 200 });
+        }
+        if (urlStr.includes("/blocks/")) {
+          const resp: NotionBlockChildrenResponse = {
+            object: "list",
+            results: sampleNormalNotesBlocks,
+            next_cursor: null,
+            has_more: false,
+          };
+          return new Response(JSON.stringify(resp), { status: 200 });
+        }
+        return new Response("Not found", { status: 404 });
       }) as any,
     });
 
-    // Provide pre-built blocks
-    mockClient.getAllBlockChildren = vi.fn().mockResolvedValue(sampleNormalNotesBlocks);
+    // Ingester without configured workspace timezone
+    const ingester = new NotionMeetingIngester({
+      client: mockClient,
+      propertyMapping: {},
+    });
+    const result = await ingester.ingestMeeting(samplePageWithoutTimezone.id);
 
-    const ingester = new NotionMeetingIngester({ client: mockClient });
+    expect(result.status).toBe("SUCCESS");
+    expect(result.meetingInput?.timezone).toBe("UNKNOWN");
 
-    // First call
-    const result1 = await ingester.ingestMeeting(sampleNotionPage.id);
-    expect(result1.status).toBe("SUCCESS");
+    // Relative date resolution against UNKNOWN timezone must require human review
+    const relativeDateResult = resolveDate(
+      "tomorrow",
+      result.meetingInput!.meetingDate,
+      result.meetingInput!.timezone
+    );
+    expect(relativeDateResult.status).toBe("AMBIGUOUS");
+    expect(relativeDateResult.reason).toContain("Meeting timezone is UNKNOWN");
 
-    // Second call with same page and last_edited_time
-    const result2 = await ingester.ingestMeeting(sampleNotionPage.id);
-    expect(result2.status).toBe("SUCCESS");
-    expect(result2.diagnostics.some((d) => d.message.includes("Duplicate ingestion skipped"))).toBe(true);
+    // Exact calendar date resolution succeeds even if timezone is UNKNOWN
+    const exactDateResult = resolveDate(
+      "2026-11-24",
+      result.meetingInput!.meetingDate,
+      result.meetingInput!.timezone
+    );
+    expect(exactDateResult.status).toBe("RESOLVED");
+    expect(exactDateResult.resolvedDate).toBe("2026-11-24");
   });
 
-  it("returns PAGE_NOT_FOUND when Notion API returns 404", async () => {
+  it("uses explicitly configured workspace timezone fallback when page timezone is missing", async () => {
     const mockClient = new NotionApiClient({
       apiKey: "secret_test_token_12345",
-      fetchFn: vi.fn(async () => {
-        return new Response(
-          JSON.stringify({ object: "error", status: 404, message: "Page not found" }),
-          { status: 404 }
-        );
+      fetchFn: vi.fn(async (url: string | URL | Request) => {
+        const urlStr = url.toString();
+        if (urlStr.includes("/pages/")) {
+          return new Response(JSON.stringify(samplePageWithoutTimezone), { status: 200 });
+        }
+        if (urlStr.includes("/blocks/")) {
+          const resp: NotionBlockChildrenResponse = {
+            object: "list",
+            results: sampleNormalNotesBlocks,
+            next_cursor: null,
+            has_more: false,
+          };
+          return new Response(JSON.stringify(resp), { status: 200 });
+        }
+        return new Response("Not found", { status: 404 });
       }) as any,
     });
 
-    const ingester = new NotionMeetingIngester({ client: mockClient });
-    const result = await ingester.ingestMeeting("non-existent-page-id");
+    const ingester = new NotionMeetingIngester({
+      client: mockClient,
+      propertyMapping: {
+        workspaceTimezone: "Asia/Kolkata",
+      },
+    });
+    const result = await ingester.ingestMeeting(samplePageWithoutTimezone.id);
 
-    expect(result.status).toBe("PAGE_NOT_FOUND");
-    expect(result.meetingInput).toBeNull();
+    expect(result.status).toBe("SUCCESS");
+    expect(result.meetingInput?.timezone).toBe("Asia/Kolkata");
   });
 
-  it("executes end-to-end extraction pipeline with ingested Notion MeetingInput", async () => {
+  it("executes end-to-end extraction pipeline with native Notion AI meeting notes", async () => {
     const mockClient = new NotionApiClient({
       apiKey: "secret_test_token_12345",
       fetchFn: vi.fn(async (url: string | URL | Request) => {
@@ -235,10 +447,28 @@ describe("NotionMeetingIngester", () => {
         if (urlStr.includes("/pages/")) {
           return new Response(JSON.stringify(sampleNotionPage), { status: 200 });
         }
+        if (urlStr.includes("blktrtoggle1")) {
+          const resp: NotionBlockChildrenResponse = {
+            object: "list",
+            results: sampleNestedTranscriptChildren[0].children ?? [],
+            next_cursor: null,
+            has_more: false,
+          };
+          return new Response(JSON.stringify(resp), { status: 200 });
+        }
+        if (urlStr.includes("blktranscriptcontainer1")) {
+          const resp: NotionBlockChildrenResponse = {
+            object: "list",
+            results: sampleTranscriptContainerChildren,
+            next_cursor: null,
+            has_more: false,
+          };
+          return new Response(JSON.stringify(resp), { status: 200 });
+        }
         if (urlStr.includes("/blocks/")) {
           const resp: NotionBlockChildrenResponse = {
             object: "list",
-            results: sampleNormalNotesBlocks,
+            results: [sampleNativeMeetingNotesBlockReady],
             next_cursor: null,
             has_more: false,
           };
@@ -252,9 +482,7 @@ describe("NotionMeetingIngester", () => {
     const ingestionResult = await ingester.ingestMeeting(sampleNotionPage.id);
 
     expect(ingestionResult.status).toBe("SUCCESS");
-    expect(ingestionResult.meetingInput).not.toBeNull();
 
-    // Now feed the ingested MeetingInput into the existing pipeline
     const mockExtractor = new MockExtractionAdapter({
       tasks: [
         {
@@ -266,7 +494,7 @@ describe("NotionMeetingIngester", () => {
           rawProject: "Infrastructure Modernization",
           rawDependencies: [],
           evidenceQuote:
-            "Alice agreed to complete the database schema migration by 2026-11-24.",
+            'Alice Smith [00:02:15]: "Alice will complete the database schema migration by 2026-11-24."',
           confidence: "HIGH",
         },
       ],

@@ -244,3 +244,177 @@ export const samplePageWithoutAttendees: NotionPageResponse = {
     },
   },
 };
+
+export const samplePageWithoutTimezone: NotionPageResponse = {
+  id: "page-no-tz-123",
+  created_time: "2026-11-20T09:00:00.000Z",
+  last_edited_time: "2026-11-20T09:30:00.000Z",
+  parent: {
+    type: "database_id",
+    database_id: "db-meetings-123",
+  },
+  archived: false,
+  properties: {
+    Name: {
+      type: "title",
+      title: [{ plain_text: "Standup Without Timezone" }],
+    },
+    Date: {
+      type: "date",
+      date: {
+        start: "2026-11-20T10:00:00.000Z",
+        end: null,
+      },
+    },
+  },
+};
+
+// =========================================================================
+// Native Notion AI Meeting Notes Fixtures (API 2026-03-11 & API 2022-06-28)
+// =========================================================================
+
+/**
+ * Modern Notion API (2026-03-11): Block type is `meeting_notes`.
+ */
+export const sampleNativeMeetingNotesBlockReady: NotionBlockObject = {
+  id: "blk-native-mn-1",
+  type: "meeting_notes",
+  has_children: false,
+  meeting_notes: {
+    title: "Sprint Planning & Infra Architecture",
+    status: "notes_ready",
+    calendar_event: {
+      id: "cal-evt-999",
+      start: "2026-11-20T10:00:00.000Z",
+      end: "2026-11-20T11:00:00.000Z",
+      time_zone: "America/New_York",
+      organizer: "alice@example.com",
+      attendees: [
+        { name: "Alice Smith", email: "alice@example.com" },
+        { name: "Bob Jones", email: "bob@example.com" },
+      ],
+    },
+    recording_window: {
+      start: "2026-11-20T10:01:00.000Z",
+      end: "2026-11-20T10:55:00.000Z",
+    },
+    summary_block_id: "blk-summary-sub-1",
+    notes_block_id: "blk-notes-sub-1",
+    transcript_block_id: "blk-transcript-container-1",
+  },
+};
+
+/**
+ * Legacy Notion API (2022-06-28): Block type is `transcription`.
+ */
+export const sampleLegacyTranscriptionBlockReady: NotionBlockObject = {
+  id: "blk-legacy-tr-1",
+  type: "transcription",
+  has_children: false,
+  transcription: {
+    title: "Legacy Infrastructure Review",
+    status: "notes_ready",
+    calendar_event: {
+      id: "cal-evt-legacy-1",
+      start: "2026-11-20T10:00:00.000Z",
+      time_zone: "Asia/Kolkata",
+    },
+    summary_block_id: "blk-summary-legacy-1",
+    notes_block_id: "blk-notes-legacy-1",
+    transcript_block_id: "blk-transcript-container-legacy",
+  },
+};
+
+export const sampleNativeMeetingNotesInProgress: NotionBlockObject = {
+  id: "blk-native-in-progress",
+  type: "meeting_notes",
+  has_children: false,
+  meeting_notes: {
+    title: "Live Product Brainstorm",
+    status: "transcription_in_progress",
+    transcript_block_id: null,
+  },
+};
+
+export const sampleNativeMeetingNotesFailed: NotionBlockObject = {
+  id: "blk-native-failed",
+  type: "meeting_notes",
+  has_children: false,
+  meeting_notes: {
+    title: "Corrupted Audio Call",
+    status: "transcription_failed",
+    transcript_block_id: null,
+  },
+};
+
+export const sampleNativeMeetingNotesMissingTranscriptId: NotionBlockObject = {
+  id: "blk-native-missing-id",
+  type: "meeting_notes",
+  has_children: false,
+  meeting_notes: {
+    title: "Completed Meeting Without Transcript ID",
+    status: "notes_ready",
+    transcript_block_id: null,
+  },
+};
+
+/**
+ * Child blocks belonging to the transcript container `blk-transcript-container-1`.
+ */
+export const sampleTranscriptContainerChildren: NotionBlockObject[] = [
+  {
+    id: "blk-tr-child-1",
+    type: "paragraph",
+    has_children: false,
+    paragraph: {
+      rich_text: [
+        {
+          plain_text:
+            'Alice Smith [00:02:15]: "Alice will complete the database schema migration by 2026-11-24."',
+        },
+      ],
+    },
+  },
+  {
+    id: "blk-tr-child-2",
+    type: "paragraph",
+    has_children: false,
+    paragraph: {
+      rich_text: [
+        {
+          plain_text:
+            'Bob Jones (00:03:45): "Bob will review security checklist once Alice finishes migration."',
+        },
+      ],
+    },
+  },
+];
+
+/**
+ * Nested transcript container children (toggle block with nested speaker paragraphs).
+ */
+export const sampleNestedTranscriptChildren: NotionBlockObject[] = [
+  {
+    id: "blk-tr-toggle-1",
+    type: "toggle",
+    has_children: true,
+    toggle: {
+      rich_text: [{ plain_text: "Session Segment 1 (00:00 - 15:00)" }],
+    },
+    children: [
+      {
+        id: "blk-tr-nested-p1",
+        type: "paragraph",
+        has_children: false,
+        paragraph: {
+          rich_text: [
+            {
+              plain_text:
+                'Alice Smith [00:04:10]: "Alice will complete the database schema migration by 2026-11-24."',
+            },
+          ],
+        },
+      },
+    ],
+  },
+];

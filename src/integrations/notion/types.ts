@@ -2,10 +2,48 @@ import { z } from "zod";
 import type { MeetingInput } from "../../contracts/input.js";
 
 /**
- * Standard Notion API Version used across Ops Brain integrations.
+ * Standard Notion API Version.
+ * Notion API version 2026-03-11 introduces native `meeting_notes` block support.
+ * Version 2022-06-28 represents the legacy transcription block type (`transcription`).
+ * Ops Brain supports both block types transparently while defaulting to the modern API version.
  */
-export const NOTION_API_VERSION = "2022-06-28";
+export const NOTION_API_VERSION = "2026-03-11";
+export const NOTION_LEGACY_API_VERSION = "2022-06-28";
 export const NOTION_BASE_URL = "https://api.notion.com/v1";
+
+/**
+ * Native Notion Meeting Notes / Transcription lifecycle statuses.
+ */
+export type MeetingNotesLifecycleStatus =
+  | "transcription_not_started"
+  | "transcription_paused"
+  | "transcription_in_progress"
+  | "transcription_failed"
+  | "summary_in_progress"
+  | "notes_ready";
+
+/**
+ * Structure of the native Notion meeting_notes / transcription block data.
+ */
+export interface NotionMeetingNotesBlockData {
+  title?: string;
+  status: MeetingNotesLifecycleStatus;
+  calendar_event?: {
+    id?: string;
+    start?: string;
+    end?: string;
+    time_zone?: string;
+    organizer?: string;
+    attendees?: Array<{ name?: string; email?: string }>;
+  };
+  recording_window?: {
+    start?: string;
+    end?: string;
+  };
+  summary_block_id?: string | null;
+  notes_block_id?: string | null;
+  transcript_block_id?: string | null;
+}
 
 /**
  * Notion Rich Text Object representation.
@@ -41,6 +79,8 @@ export type SupportedBlockType =
   | "toggle"
   | "quote"
   | "callout"
+  | "meeting_notes"
+  | "transcription"
   | "child_page"
   | "child_database";
 
@@ -50,28 +90,6 @@ export interface NotionBlockBase {
   has_children: boolean;
   children?: NotionBlockObject[];
   [key: string]: unknown;
-}
-
-export interface NotionTextBlock extends NotionBlockBase {
-  type:
-    | "paragraph"
-    | "heading_1"
-    | "heading_2"
-    | "heading_3"
-    | "bulleted_list_item"
-    | "numbered_list_item"
-    | "toggle"
-    | "quote"
-    | "callout";
-  [key: string]: unknown;
-}
-
-export interface NotionToDoBlock extends NotionBlockBase {
-  type: "to_do";
-  to_do: {
-    rich_text: NotionRichTextItem[];
-    checked: boolean;
-  };
 }
 
 export type NotionBlockObject = NotionBlockBase & {
@@ -85,6 +103,8 @@ export type NotionBlockObject = NotionBlockBase & {
   quote?: { rich_text: NotionRichTextItem[] };
   callout?: { rich_text: NotionRichTextItem[]; icon?: unknown };
   to_do?: { rich_text: NotionRichTextItem[]; checked: boolean };
+  meeting_notes?: NotionMeetingNotesBlockData;
+  transcription?: NotionMeetingNotesBlockData;
   child_page?: { title: string };
   child_database?: { title: string };
 };
@@ -169,7 +189,8 @@ export interface NotionMeetingsPropertyMapping {
   dateField?: string;        // Default: "Date" or "Meeting Date"
   timezoneField?: string;    // Default: "Timezone"
   attendeesField?: string;   // Default: "Attendees" or "Participants"
-  defaultTimezone?: string;  // Default fallback: "Asia/Kolkata" or "UTC"
+  workspaceTimezone?: string;// Explicitly configured workspace timezone fallback (e.g. "Asia/Kolkata")
+  defaultTimezone?: string;  // Backward-compatible alias for workspaceTimezone
 }
 
 /**
@@ -193,6 +214,11 @@ export interface ParsedBlockContent {
   transcriptContent: string;
   notesContent: string;
   provenance: BlockProvenance[];
+  nativeMeetingNotes?: {
+    blockId: string;
+    blockType: "meeting_notes" | "transcription";
+    data: NotionMeetingNotesBlockData;
+  };
   totalBlocksProcessed: number;
   unsupportedBlocksSkipped: number;
   diagnostics: Array<{
@@ -205,19 +231,40 @@ export interface ParsedBlockContent {
 
 /**
  * Ingestion status taxonomy.
+ * - SUCCESS: Valid MeetingInput constructed.
+ * - TRANSCRIPT_PENDING: Transcription in progress, paused, or not yet compiled.
+ * - TRANSCRIPTION_FAILED: Transcription failed in Notion AI; cannot be processed.
+ * - INSUFFICIENT_CONTENT: Content exists but is below minimum viable threshold.
+ * - PAGE_NOT_FOUND: 404 or inaccessible page.
+ * - API_ERROR: Network or permission error.
  */
 export type NotionIngestionStatus =
   | "SUCCESS"
   | "TRANSCRIPT_PENDING"
+  | "TRANSCRIPTION_FAILED"
   | "INSUFFICIENT_CONTENT"
   | "PAGE_NOT_FOUND"
   | "API_ERROR";
 
+/**
+ * Structured ingestion output.
+ *
+ * IDEMPOTENCY NOTE:
+ * The in-memory cache used by NotionMeetingIngester is a prototype safeguard only:
+ *  - It does NOT survive process restarts or worker scaling.
+ *  - It does NOT provide cross-instance webhook coordination.
+ * To enable durable deduplication in production (Milestones 7.3 & 7.5),
+ * callers MUST store and check `sourceIdentity` in a persistent store.
+ */
 export interface NotionIngestionResult {
   status: NotionIngestionStatus;
   pageId: string;
   meetingInput: MeetingInput | null;
   parsedContent?: ParsedBlockContent;
+  lifecycleStatus?: MeetingNotesLifecycleStatus;
+  sourceIdentity: string;    // Stable ingestion identity: "notion:<pageId>:<sourceVersion>"
+  sourcePageUrl?: string;    // Direct URL: "https://www.notion.so/<pageId>"
+  sourceBlockId?: string;    // Meeting notes block ID if native
   diagnostics: Array<{
     level: "INFO" | "WARNING" | "ERROR";
     message: string;
@@ -226,3 +273,20 @@ export interface NotionIngestionResult {
   lastEditedTime?: string;
   sourceVersion?: string;
 }
+
+/**
+ * APPROVAL IDENTITY DISTINCTION WARNING:
+ * 
+ * In Notion, `page.last_edited_by` indicates only the last user who made ANY edit
+ * to the page (such as fixing a typo, adding a comment, or automated bot updates).
+ *
+ * It must NEVER be treated as definitive proof of who approved a proposal:
+ * 1. "Last Editor": The user who last touched the Notion page object.
+ * 2. "Approval Actor": The specific authenticated user who explicitly transitioned
+ *    the status property to 'Approved' (captured via audit log or signed webhook).
+ * 3. "Authorized Reviewer": A user verified against the team directory / permission
+ *    list to possess approval authority.
+ *
+ * Full approval revalidation in Milestone 7.3 must explicitly verify that the Approval Actor
+ * is an Authorized Reviewer rather than relying on `last_edited_by`.
+ */

@@ -52,14 +52,28 @@ export class NotionBlockParser {
 
     let inTranscriptSection = false;
     let foundExplicitTranscriptSection = false;
+    let nativeMeetingNotes: ParsedBlockContent["nativeMeetingNotes"] | undefined;
 
-    // First pass: check if any top-level heading designates a dedicated "Transcript" section
+    // First pass: check for native meeting_notes / transcription block or dedicated heading
     for (const b of blocks) {
+      if (b.type === "meeting_notes" && b.meeting_notes) {
+        nativeMeetingNotes = {
+          blockId: b.id,
+          blockType: "meeting_notes",
+          data: b.meeting_notes,
+        };
+      } else if (b.type === "transcription" && b.transcription) {
+        nativeMeetingNotes = {
+          blockId: b.id,
+          blockType: "transcription",
+          data: b.transcription,
+        };
+      }
+
       if (b.type === "heading_1" || b.type === "heading_2" || b.type === "heading_3") {
         const hText = this.getBlockText(b).trim();
         if (TRANSCRIPT_SECTION_HEADER_REGEX.test(hText)) {
           foundExplicitTranscriptSection = true;
-          break;
         }
       }
     }
@@ -144,6 +158,7 @@ export class NotionBlockParser {
       transcriptContent,
       notesContent,
       provenance,
+      nativeMeetingNotes,
       totalBlocksProcessed: totalBlocks,
       unsupportedBlocksSkipped: unsupportedSkipped,
       diagnostics,
@@ -216,6 +231,18 @@ export class NotionBlockParser {
       case "callout": {
         const text = extractPlainTextFromRichText(block.callout?.rich_text);
         return text ? `${indent}[Note: ${text}]` : "";
+      }
+      case "meeting_notes": {
+        const data = block.meeting_notes;
+        return data
+          ? `${indent}[Meeting Notes: ${data.title ?? "Untitled"} (Status: ${data.status})]`
+          : "";
+      }
+      case "transcription": {
+        const data = block.transcription;
+        return data
+          ? `${indent}[Meeting Notes: ${data.title ?? "Untitled"} (Status: ${data.status})]`
+          : "";
       }
       case "child_page":
       case "child_database":

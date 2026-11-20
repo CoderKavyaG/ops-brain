@@ -9,10 +9,11 @@ import type {
   NotionMeetingsPropertyMapping,
   NotionIngestionResult,
   NotionPageResponse,
-  NotionPageProperty,
+  NotionBlockObject,
+  MeetingNotesLifecycleStatus,
+  ParsedBlockContent,
 } from "./types.js";
 
-const DEFAULT_TIMEZONE = "Asia/Kolkata";
 const MIN_CONTENT_CHAR_THRESHOLD = 30;
 
 const PLACEHOLDER_PATTERNS = [
@@ -33,7 +34,11 @@ export interface IngesterOptions {
 
 /**
  * Ingests Notion meeting pages into standard Ops Brain MeetingInput contracts.
- * Handles delayed transcripts, property normalization, timezones, and deduplication.
+ * Supports both modern native Notion AI Meeting Notes (`meeting_notes`, API 2026-03-11),
+ * legacy transcription blocks (`transcription`, API 2022-06-28), and ordinary Notion pages.
+ *
+ * Implements strict timezone rules (metadata -> workspace timezone -> UNKNOWN)
+ * and generates stable source identities for durable deduplication.
  */
 export class NotionMeetingIngester {
   private readonly client: NotionApiClient;
@@ -55,6 +60,8 @@ export class NotionMeetingIngester {
   async ingestMeeting(pageId: string): Promise<NotionIngestionResult> {
     const retrievedAt = new Date().toISOString();
     const cleanId = pageId.trim();
+    const cleanUuid = cleanId.replace(/-/g, "");
+    const sourcePageUrl = `https://www.notion.so/${cleanUuid}`;
 
     let page: NotionPageResponse;
     try {
@@ -65,6 +72,8 @@ export class NotionMeetingIngester {
           status: "PAGE_NOT_FOUND",
           pageId: cleanId,
           meetingInput: null,
+          sourceIdentity: `notion:${cleanId}:unknown`,
+          sourcePageUrl,
           diagnostics: [
             {
               level: "ERROR",
@@ -79,6 +88,8 @@ export class NotionMeetingIngester {
         status: "API_ERROR",
         pageId: cleanId,
         meetingInput: null,
+        sourceIdentity: `notion:${cleanId}:unknown`,
+        sourcePageUrl,
         diagnostics: [
           {
             level: "ERROR",
@@ -91,9 +102,11 @@ export class NotionMeetingIngester {
       };
     }
 
-    // Deduplication check: compare pageId + last_edited_time
-    const cacheKey = `${page.id}:${page.last_edited_time}`;
-    const cached = this.cache.get(cacheKey);
+    const sourceVersion = page.last_edited_time;
+    const sourceIdentity = `notion:${cleanId}:${sourceVersion}`;
+
+    // Prototype in-memory cache check
+    const cached = this.cache.get(sourceIdentity);
     if (cached) {
       return {
         ...cached,
@@ -101,14 +114,14 @@ export class NotionMeetingIngester {
           ...cached.diagnostics,
           {
             level: "INFO",
-            message: `Duplicate ingestion skipped for page ${page.id} (last_edited_time: ${page.last_edited_time})`,
+            message: `Duplicate ingestion skipped for page ${page.id} (sourceVersion: ${sourceVersion})`,
           },
         ],
       };
     }
 
-    // Fetch block contents recursively
-    let blocks;
+    // Fetch top-level page blocks
+    let blocks: NotionBlockObject[];
     try {
       blocks = await this.client.getAllBlockChildren(cleanId);
     } catch (err: unknown) {
@@ -116,6 +129,8 @@ export class NotionMeetingIngester {
         status: "API_ERROR",
         pageId: cleanId,
         meetingInput: null,
+        sourceIdentity,
+        sourcePageUrl,
         diagnostics: [
           {
             level: "ERROR",
@@ -126,13 +141,252 @@ export class NotionMeetingIngester {
         ],
         retrievedAt,
         lastEditedTime: page.last_edited_time,
+        sourceVersion,
       };
     }
 
-    // Parse block tree
+    // Parse top-level block tree
     const parsed = this.parser.parseBlocks(blocks);
 
-    // Check for delayed / empty transcript
+    // 1. Native Notion AI Meeting Notes / Transcription Path
+    if (parsed.nativeMeetingNotes) {
+      return this.handleNativeMeetingNotesIngestion(
+        cleanId,
+        page,
+        parsed,
+        sourceIdentity,
+        sourcePageUrl,
+        sourceVersion,
+        retrievedAt
+      );
+    }
+
+    // 2. Ordinary Notion Page Ingestion Path
+    return this.handleOrdinaryPageIngestion(
+      cleanId,
+      page,
+      blocks,
+      parsed,
+      sourceIdentity,
+      sourcePageUrl,
+      sourceVersion,
+      retrievedAt
+    );
+  }
+
+  /**
+   * Processes a page containing a native Notion AI Meeting Notes block (or legacy transcription block).
+   */
+  private async handleNativeMeetingNotesIngestion(
+    cleanId: string,
+    page: NotionPageResponse,
+    parsed: ParsedBlockContent,
+    sourceIdentity: string,
+    sourcePageUrl: string,
+    sourceVersion: string,
+    retrievedAt: string
+  ): Promise<NotionIngestionResult> {
+    const native = parsed.nativeMeetingNotes!;
+    const data = native.data;
+    const blockId = native.blockId;
+    const lifecycleStatus: MeetingNotesLifecycleStatus = data.status;
+
+    // Check lifecycle status
+    if (lifecycleStatus === "transcription_failed") {
+      const result: NotionIngestionResult = {
+        status: "TRANSCRIPTION_FAILED",
+        pageId: cleanId,
+        meetingInput: null,
+        parsedContent: parsed,
+        lifecycleStatus,
+        sourceIdentity,
+        sourcePageUrl,
+        sourceBlockId: blockId,
+        diagnostics: [
+          {
+            level: "ERROR",
+            message:
+              "Notion AI meeting notes transcription failed during audio processing. Cannot proceed with task extraction.",
+          },
+        ],
+        retrievedAt,
+        lastEditedTime: page.last_edited_time,
+        sourceVersion,
+      };
+      this.cache.set(sourceIdentity, result);
+      return result;
+    }
+
+    if (lifecycleStatus !== "notes_ready") {
+      const result: NotionIngestionResult = {
+        status: "TRANSCRIPT_PENDING",
+        pageId: cleanId,
+        meetingInput: null,
+        parsedContent: parsed,
+        lifecycleStatus,
+        sourceIdentity,
+        sourcePageUrl,
+        sourceBlockId: blockId,
+        diagnostics: [
+          {
+            level: "WARNING",
+            message: `Notion AI meeting notes transcription is currently ${lifecycleStatus}. Transcript is not yet ready.`,
+          },
+        ],
+        retrievedAt,
+        lastEditedTime: page.last_edited_time,
+        sourceVersion,
+      };
+      this.cache.set(sourceIdentity, result);
+      return result;
+    }
+
+    // Lifecycle is notes_ready: Fetch child blocks of transcript_block_id
+    let transcriptText = "";
+    let effectiveParsed = parsed;
+
+    if (data.transcript_block_id) {
+      try {
+        const transcriptChildren = await this.client.getAllBlockChildren(
+          data.transcript_block_id
+        );
+        const transcriptParsed = this.parser.parseBlocks(transcriptChildren);
+        transcriptText = (
+          transcriptParsed.transcriptContent || transcriptParsed.plainText
+        ).trim();
+
+        effectiveParsed = {
+          ...transcriptParsed,
+          nativeMeetingNotes: native,
+        };
+      } catch (err: unknown) {
+        return {
+          status: "API_ERROR",
+          pageId: cleanId,
+          meetingInput: null,
+          lifecycleStatus,
+          sourceIdentity,
+          sourcePageUrl,
+          sourceBlockId: blockId,
+          diagnostics: [
+            {
+              level: "ERROR",
+              message: `Failed to fetch transcript child blocks from transcript_block_id (${data.transcript_block_id}): ${
+                err instanceof Error ? err.message : String(err)
+              }`,
+            },
+          ],
+          retrievedAt,
+          lastEditedTime: page.last_edited_time,
+          sourceVersion,
+        };
+      }
+    } else {
+      // If transcript_block_id is missing, fall back to notes_block_id or page body
+      transcriptText = (parsed.transcriptContent || parsed.plainText).trim();
+    }
+
+    if (!transcriptText || transcriptText.length < this.minContentLength) {
+      const result: NotionIngestionResult = {
+        status: "INSUFFICIENT_CONTENT",
+        pageId: cleanId,
+        meetingInput: null,
+        parsedContent: effectiveParsed,
+        lifecycleStatus,
+        sourceIdentity,
+        sourcePageUrl,
+        sourceBlockId: blockId,
+        diagnostics: [
+          {
+            level: "WARNING",
+            message: `Transcript content length (${transcriptText.length} chars) is below minimum threshold (${this.minContentLength} chars).`,
+          },
+        ],
+        retrievedAt,
+        lastEditedTime: page.last_edited_time,
+        sourceVersion,
+      };
+      this.cache.set(sourceIdentity, result);
+      return result;
+    }
+
+    // Extract metadata from meeting_notes / calendar_event, falling back to page properties
+    const title = data.title?.trim() || this.extractTitle(page);
+    const meetingDate = this.extractNativeMeetingDate(data, page);
+    const timezone = this.extractNativeTimezone(data, page);
+    const attendees = this.extractNativeAttendees(data, page);
+
+    const rawMeetingInput = {
+      id: cleanId,
+      title: title || "Untitled Meeting",
+      content: transcriptText,
+      meetingDate,
+      timezone,
+      attendees: attendees.length > 0 ? attendees : undefined,
+    };
+
+    const parseResult = MeetingInputSchema.safeParse(rawMeetingInput);
+    if (!parseResult.success) {
+      return {
+        status: "INSUFFICIENT_CONTENT",
+        pageId: cleanId,
+        meetingInput: null,
+        parsedContent: effectiveParsed,
+        lifecycleStatus,
+        sourceIdentity,
+        sourcePageUrl,
+        sourceBlockId: blockId,
+        diagnostics: [
+          {
+            level: "ERROR",
+            message: `Failed to construct valid MeetingInput from native meeting notes: ${JSON.stringify(
+              parseResult.error.format()
+            )}`,
+          },
+        ],
+        retrievedAt,
+        lastEditedTime: page.last_edited_time,
+        sourceVersion,
+      };
+    }
+
+    const result: NotionIngestionResult = {
+      status: "SUCCESS",
+      pageId: cleanId,
+      meetingInput: parseResult.data,
+      parsedContent: effectiveParsed,
+      lifecycleStatus,
+      sourceIdentity,
+      sourcePageUrl,
+      sourceBlockId: blockId,
+      diagnostics: [
+        {
+          level: "INFO",
+          message: `Successfully ingested native Notion AI meeting notes "${parseResult.data.title}" (status: notes_ready)`,
+        },
+      ],
+      retrievedAt,
+      lastEditedTime: page.last_edited_time,
+      sourceVersion,
+    };
+
+    this.cache.set(sourceIdentity, result);
+    return result;
+  }
+
+  /**
+   * Processes an ordinary Notion page without a native meeting notes block.
+   */
+  private handleOrdinaryPageIngestion(
+    cleanId: string,
+    page: NotionPageResponse,
+    blocks: NotionBlockObject[],
+    parsed: ParsedBlockContent,
+    sourceIdentity: string,
+    sourcePageUrl: string,
+    sourceVersion: string,
+    retrievedAt: string
+  ): NotionIngestionResult {
     const textToCheck = (parsed.transcriptContent || parsed.plainText).trim();
 
     if (blocks.length === 0 || textToCheck.length === 0) {
@@ -141,6 +395,8 @@ export class NotionMeetingIngester {
         pageId: cleanId,
         meetingInput: null,
         parsedContent: parsed,
+        sourceIdentity,
+        sourcePageUrl,
         diagnostics: [
           {
             level: "WARNING",
@@ -150,9 +406,9 @@ export class NotionMeetingIngester {
         ],
         retrievedAt,
         lastEditedTime: page.last_edited_time,
-        sourceVersion: page.last_edited_time,
+        sourceVersion,
       };
-      this.cache.set(cacheKey, result);
+      this.cache.set(sourceIdentity, result);
       return result;
     }
 
@@ -171,6 +427,8 @@ export class NotionMeetingIngester {
         pageId: cleanId,
         meetingInput: null,
         parsedContent: parsed,
+        sourceIdentity,
+        sourcePageUrl,
         diagnostics: [
           {
             level: "WARNING",
@@ -179,9 +437,9 @@ export class NotionMeetingIngester {
         ],
         retrievedAt,
         lastEditedTime: page.last_edited_time,
-        sourceVersion: page.last_edited_time,
+        sourceVersion,
       };
-      this.cache.set(cacheKey, result);
+      this.cache.set(sourceIdentity, result);
       return result;
     }
 
@@ -191,6 +449,8 @@ export class NotionMeetingIngester {
         pageId: cleanId,
         meetingInput: null,
         parsedContent: parsed,
+        sourceIdentity,
+        sourcePageUrl,
         diagnostics: [
           {
             level: "WARNING",
@@ -199,13 +459,12 @@ export class NotionMeetingIngester {
         ],
         retrievedAt,
         lastEditedTime: page.last_edited_time,
-        sourceVersion: page.last_edited_time,
+        sourceVersion,
       };
-      this.cache.set(cacheKey, result);
+      this.cache.set(sourceIdentity, result);
       return result;
     }
 
-    // Extract page metadata
     const title = this.extractTitle(page);
     const meetingDate = this.extractDate(page);
     const timezone = this.extractTimezone(page);
@@ -227,6 +486,8 @@ export class NotionMeetingIngester {
         pageId: cleanId,
         meetingInput: null,
         parsedContent: parsed,
+        sourceIdentity,
+        sourcePageUrl,
         diagnostics: [
           {
             level: "ERROR",
@@ -237,7 +498,7 @@ export class NotionMeetingIngester {
         ],
         retrievedAt,
         lastEditedTime: page.last_edited_time,
-        sourceVersion: page.last_edited_time,
+        sourceVersion,
       };
     }
 
@@ -246,6 +507,8 @@ export class NotionMeetingIngester {
       pageId: cleanId,
       meetingInput: parseResult.data,
       parsedContent: parsed,
+      sourceIdentity,
+      sourcePageUrl,
       diagnostics: [
         {
           level: "INFO",
@@ -254,11 +517,57 @@ export class NotionMeetingIngester {
       ],
       retrievedAt,
       lastEditedTime: page.last_edited_time,
-      sourceVersion: page.last_edited_time,
+      sourceVersion,
     };
 
-    this.cache.set(cacheKey, finalResult);
+    this.cache.set(sourceIdentity, finalResult);
     return finalResult;
+  }
+
+  private extractNativeMeetingDate(
+    data: NonNullable<ParsedBlockContent["nativeMeetingNotes"]>["data"],
+    page: NotionPageResponse
+  ): string {
+    if (data.calendar_event?.start) {
+      const raw = data.calendar_event.start;
+      if (raw.includes("T")) {
+        const parsed = new Date(raw);
+        if (!isNaN(parsed.getTime())) {
+          return parsed.toISOString();
+        }
+      } else if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+        return `${raw}T10:00:00.000Z`;
+      }
+    }
+    return this.extractDate(page);
+  }
+
+  private extractNativeTimezone(
+    data: NonNullable<ParsedBlockContent["nativeMeetingNotes"]>["data"],
+    page: NotionPageResponse
+  ): string {
+    // 1. Explicit timezone from calendar event metadata
+    if (data.calendar_event?.time_zone) {
+      const tz = data.calendar_event.time_zone.trim();
+      if (isValidIanaTimezone(tz)) {
+        return tz;
+      }
+    }
+    // 2. Page property or configured workspace timezone
+    return this.extractTimezone(page);
+  }
+
+  private extractNativeAttendees(
+    data: NonNullable<ParsedBlockContent["nativeMeetingNotes"]>["data"],
+    page: NotionPageResponse
+  ): string[] {
+    if (data.calendar_event?.attendees && Array.isArray(data.calendar_event.attendees)) {
+      const names = data.calendar_event.attendees
+        .map((a) => a.name || a.email || "")
+        .filter((n) => n.trim().length > 0);
+      if (names.length > 0) return names;
+    }
+    return this.extractAttendees(page);
   }
 
   private extractTitle(page: NotionPageResponse): string {
@@ -302,15 +611,12 @@ export class NotionMeetingIngester {
         typeof (prop.date as { start: string }).start === "string"
       ) {
         const rawDate = (prop.date as { start: string }).start;
-        // Check if rawDate is ISO datetime (contains 'T') or date-only (YYYY-MM-DD)
         if (rawDate.includes("T")) {
-          // Normalize to valid ISO UTC string
           const parsed = new Date(rawDate);
           if (!isNaN(parsed.getTime())) {
             return parsed.toISOString();
           }
         } else if (/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) {
-          // Date only, default to 10:00:00Z on that day
           return `${rawDate}T10:00:00.000Z`;
         }
       }
@@ -327,6 +633,13 @@ export class NotionMeetingIngester {
     return new Date().toISOString();
   }
 
+  /**
+   * Deterministic Timezone Resolution:
+   * 1. Explicit timezone from meeting page property metadata.
+   * 2. Explicitly configured workspace timezone (`mapping.workspaceTimezone`).
+   * 3. If neither exists, mark as "UNKNOWN" to require human review before resolving relative dates.
+   * NEVER infers timezone from a person's name, country guess, or server location.
+   */
   private extractTimezone(page: NotionPageResponse): string {
     const candidateKeys = [
       this.mapping.timezoneField,
@@ -359,8 +672,15 @@ export class NotionMeetingIngester {
       }
     }
 
-    const fallback = this.mapping.defaultTimezone || DEFAULT_TIMEZONE;
-    return isValidIanaTimezone(fallback) ? fallback : DEFAULT_TIMEZONE;
+    // 2. Explicitly configured workspace timezone
+    const workspaceTz =
+      this.mapping.workspaceTimezone ?? this.mapping.defaultTimezone;
+    if (workspaceTz && isValidIanaTimezone(workspaceTz.trim())) {
+      return workspaceTz.trim();
+    }
+
+    // 3. Mark as UNKNOWN - requires human review for relative dates
+    return "UNKNOWN";
   }
 
   private extractAttendees(page: NotionPageResponse): string[] {

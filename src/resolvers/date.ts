@@ -236,35 +236,8 @@ export function resolveDate(
   }
 
   const lower = normalized.toLowerCase();
-  const refParts = getZonedDateParts(meetingTimestamp, timezone);
 
-  // 1. "today"
-  if (lower === "today") {
-    return {
-      status: "RESOLVED",
-      resolvedDate: formatYmd(refParts.year, refParts.month, refParts.day),
-      rawExpression: rawTrimmed,
-      reason: "Resolved relative to meeting local date",
-    };
-  }
-
-  // 2. "tomorrow"
-  if (lower === "tomorrow") {
-    const nextDay = advanceCalendarDays(
-      refParts.year,
-      refParts.month,
-      refParts.day,
-      1
-    );
-    return {
-      status: "RESOLVED",
-      resolvedDate: formatYmd(nextDay.year, nextDay.month, nextDay.day),
-      rawExpression: rawTrimmed,
-      reason: "Resolved to meeting local date + 1 day",
-    };
-  }
-
-  // 3. Normalized vague expressions (e.g. "due soon")
+  // 1. Normalized vague expressions (e.g. "due soon")
   if (VAGUE_EXPRESSIONS[lower]) {
     return {
       status: "AMBIGUOUS",
@@ -274,7 +247,7 @@ export function resolveDate(
     };
   }
 
-  // 4. Explicit ISO date (YYYY-MM-DD)
+  // 2. Explicit ISO date (YYYY-MM-DD)
   const isoMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(normalized);
   if (isoMatch) {
     if (isValidCalendarDateString(normalized)) {
@@ -294,7 +267,7 @@ export function resolveDate(
     }
   }
 
-  // 5. Explicit Slash Format (YYYY/MM/DD)
+  // 3. Explicit Slash Format (YYYY/MM/DD)
   const slashMatch = /^(\d{4})\/(\d{2})\/(\d{2})$/.exec(normalized);
   if (slashMatch) {
     const formatted = `${slashMatch[1]}-${slashMatch[2]}-${slashMatch[3]}`;
@@ -315,7 +288,7 @@ export function resolveDate(
     }
   }
 
-  // 6. Named Month Calendar Formats:
+  // 4. Named Month Calendar Formats:
   // e.g., "Nov 25, 2026", "November 25, 2026", "Nov 25 2026"
   const monthFirstMatch =
     /^([A-Za-z]+)\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})$/.exec(normalized);
@@ -370,6 +343,44 @@ export function resolveDate(
         };
       }
     }
+  }
+
+  // 5. Check if timezone is unknown before attempting relative date resolution
+  if (timezone === "UNKNOWN") {
+    return {
+      status: "AMBIGUOUS",
+      resolvedDate: null,
+      rawExpression: rawTrimmed,
+      reason: `Meeting timezone is UNKNOWN. Relative date expression '${rawTrimmed}' cannot be resolved without an explicit timezone and requires human review.`,
+    };
+  }
+
+  const refParts = getZonedDateParts(meetingTimestamp, timezone);
+
+  // 6. Relative "today"
+  if (lower === "today") {
+    return {
+      status: "RESOLVED",
+      resolvedDate: formatYmd(refParts.year, refParts.month, refParts.day),
+      rawExpression: rawTrimmed,
+      reason: "Resolved relative to meeting local date",
+    };
+  }
+
+  // 7. Relative "tomorrow"
+  if (lower === "tomorrow") {
+    const nextDay = advanceCalendarDays(
+      refParts.year,
+      refParts.month,
+      refParts.day,
+      1
+    );
+    return {
+      status: "RESOLVED",
+      resolvedDate: formatYmd(nextDay.year, nextDay.month, nextDay.day),
+      rawExpression: rawTrimmed,
+      reason: "Resolved to meeting local date + 1 day",
+    };
   }
 
   // 7. Unrecognized or ambiguous expression

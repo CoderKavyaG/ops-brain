@@ -31,7 +31,10 @@ export const MeetingInputSchema = z
     timezone: z
       .string()
       .min(1, "Timezone cannot be empty")
-      .refine(isValidIanaTimezone, { message: "Invalid IANA timezone" }),
+      .refine(
+        (tz) => tz === "UNKNOWN" || isValidIanaTimezone(tz),
+        { message: "Invalid IANA timezone (or 'UNKNOWN')" }
+      ),
     attendees: z.array(z.string().min(1)).optional(),
   })
   .strict();

@@ -79,6 +79,18 @@ describe("Milestone 1 & 2: Contract Schemas and Invariants", () => {
       }
     });
 
+    it("accepts 'UNKNOWN' as a valid fallback timezone requiring manual review", () => {
+      const withUnknown = {
+        ...sampleMeetingInput,
+        timezone: "UNKNOWN",
+      };
+      const result = MeetingInputSchema.safeParse(withUnknown);
+      expect(result.success).toBe(true);
+      if (result.success) {
+        expect(result.data.timezone).toBe("UNKNOWN");
+      }
+    });
+
     it("helper isValidIanaTimezone properly distinguishes valid and invalid zones", () => {
       expect(isValidIanaTimezone("America/New_York")).toBe(true);
       expect(isValidIanaTimezone("Asia/Kolkata")).toBe(true);

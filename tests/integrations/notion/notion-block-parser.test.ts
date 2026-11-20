@@ -5,7 +5,8 @@ import {
   sampleTranscriptBlocks,
   sampleNestedBlocks,
   sampleUnsupportedAndRichBlocks,
-  sampleDelayedTranscriptBlocks,
+  sampleNativeMeetingNotesBlockReady,
+  sampleLegacyTranscriptionBlockReady,
 } from "../../fixtures/notion-fixtures.js";
 
 describe("NotionBlockParser", () => {
@@ -49,7 +50,6 @@ describe("NotionBlockParser", () => {
   it("handles nested blocks (toggle and indented children) without duplicating text", () => {
     const result = parser.parseBlocks(sampleNestedBlocks);
 
-    // 1 toggle + 1 paragraph + 1 bullet + 1 subbullet = 4 blocks total
     expect(result.totalBlocksProcessed).toBe(4);
     expect(result.provenance).toHaveLength(4);
 
@@ -61,19 +61,50 @@ describe("NotionBlockParser", () => {
       "Bob will review security checklist once migration is done."
     );
 
-    // Verify indentation levels
-    expect(result.provenance[0].indentLevel).toBe(0); // toggle
-    expect(result.provenance[1].indentLevel).toBe(1); // nested paragraph
-    expect(result.provenance[2].indentLevel).toBe(1); // nested bullet
-    expect(result.provenance[3].indentLevel).toBe(2); // sub-bullet
+    expect(result.provenance[0].indentLevel).toBe(0);
+    expect(result.provenance[1].indentLevel).toBe(1);
+    expect(result.provenance[2].indentLevel).toBe(1);
+    expect(result.provenance[3].indentLevel).toBe(2);
+  });
+
+  it("detects and parses modern Notion AI meeting_notes block (API 2026-03-11)", () => {
+    const result = parser.parseBlocks([sampleNativeMeetingNotesBlockReady]);
+
+    expect(result.totalBlocksProcessed).toBe(1);
+    expect(result.nativeMeetingNotes).toBeDefined();
+    expect(result.nativeMeetingNotes?.blockType).toBe("meeting_notes");
+    expect(result.nativeMeetingNotes?.data.title).toBe(
+      "Sprint Planning & Infra Architecture"
+    );
+    expect(result.nativeMeetingNotes?.data.status).toBe("notes_ready");
+    expect(result.nativeMeetingNotes?.data.transcript_block_id).toBe(
+      "blk-transcript-container-1"
+    );
+    expect(result.plainText).toContain(
+      "[Meeting Notes: Sprint Planning & Infra Architecture (Status: notes_ready)]"
+    );
+  });
+
+  it("detects and parses legacy Notion transcription block (API 2022-06-28)", () => {
+    const result = parser.parseBlocks([sampleLegacyTranscriptionBlockReady]);
+
+    expect(result.totalBlocksProcessed).toBe(1);
+    expect(result.nativeMeetingNotes).toBeDefined();
+    expect(result.nativeMeetingNotes?.blockType).toBe("transcription");
+    expect(result.nativeMeetingNotes?.data.title).toBe(
+      "Legacy Infrastructure Review"
+    );
+    expect(result.nativeMeetingNotes?.data.status).toBe("notes_ready");
+    expect(result.nativeMeetingNotes?.data.transcript_block_id).toBe(
+      "blk-transcript-container-legacy"
+    );
   });
 
   it("safely skips unsupported block types (image, divider, code) with diagnostics", () => {
     const result = parser.parseBlocks(sampleUnsupportedAndRichBlocks);
 
-    // callout, quote, divider, image, code = 5 blocks
     expect(result.totalBlocksProcessed).toBe(5);
-    expect(result.unsupportedBlocksSkipped).toBe(3); // divider, image, code skipped
+    expect(result.unsupportedBlocksSkipped).toBe(3);
 
     expect(result.plainText).toContain(
       "[Note: Important: Team will execute the portal launch milestone on 2026-12-10.]"
@@ -82,7 +113,6 @@ describe("NotionBlockParser", () => {
       '"Consensus reached: Vikram will lead the backend API schema by Friday."'
     );
 
-    // Diagnostics should report skipped blocks
     const warnings = result.diagnostics.filter((d) => d.level === "INFO");
     expect(warnings.length).toBe(3);
     expect(warnings[0].message).toContain("divider");
