@@ -266,6 +266,8 @@ export interface TasksPropertyMappingConfig {
   proposalHashField?: string;      // Candidate: "Proposal Hash", "Managed Hash"
   requireProposalHash?: boolean;   // Require proposal hash property for updates to prevent clobbering
   ambiguityFlagsField?: string;    // Candidate: "Ambiguity Flags", "Flags"
+  reviewedByField?: string;        // Candidate: "Reviewed By", "Approved By", "Reviewer"
+  reviewedAtField?: string;        // Candidate: "Reviewed At", "Approved At", "Review Date"
 }
 
 export type ProposalFieldKey =
@@ -279,7 +281,9 @@ export type ProposalFieldKey =
   | "proposalId"
   | "proposalVersion"
   | "proposalHash"
-  | "ambiguityFlags";
+  | "ambiguityFlags"
+  | "reviewedBy"
+  | "reviewedAt";
 
 /**
  * Verified schema mapping result produced by TasksSchemaInspector.

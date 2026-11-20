@@ -11,7 +11,20 @@ export type ProposalLifecycleState =
   | "SUPERSEDED";
 
 /**
+ * Untrusted context provided by incoming callers/webhooks.
+ * Callers MUST NOT be able to inject trusted claims like isAuthorizedReviewer.
+ */
+export interface UntrustedActorContext {
+  actorId?: string;
+  signature?: string;
+  token?: string;
+  method?: string;
+  rawHeaders?: Record<string, string>;
+}
+
+/**
  * Represents an authenticated human actor attempting a state transition.
+ * Only constructed by trusted ActorAuthenticator implementations after verifying credentials/signatures.
  */
 export interface AuthenticatedActor {
   actorId: string;
@@ -25,11 +38,22 @@ export interface AuthenticatedActor {
  * Interface for verifying actor authenticity and reviewer permissions.
  */
 export interface ActorAuthenticator {
-  authenticate(context: {
-    actorId?: string;
-    signature?: string;
-    method?: string;
-  }): Promise<AuthenticatedActor>;
+  authenticate(context: UntrustedActorContext): Promise<AuthenticatedActor>;
+}
+
+/**
+ * Default fail-closed authenticator for production when no identity provider (e.g. Slack signed interactions) is configured.
+ * Guarantees approvals cannot be processed anonymously or with mock credentials in production.
+ */
+export class DisabledProductionAuthenticator implements ActorAuthenticator {
+  async authenticate(_context: UntrustedActorContext): Promise<AuthenticatedActor> {
+    return {
+      actorId: "",
+      actorName: "Unauthenticated",
+      isAuthorizedReviewer: false,
+      authMethod: "UNAUTHENTICATED",
+    };
+  }
 }
 
 /**
@@ -43,11 +67,20 @@ export interface ApprovalRequest {
   expectedHash: string;
   action: "APPROVE" | "REJECT";
   rejectionReason?: string;
-  actorContext: {
-    actorId?: string;
-    signature?: string;
-    method?: string;
-  };
+  actorContext: UntrustedActorContext;
+}
+
+/**
+ * Structured request to activate an already approved task proposal.
+ * Strictly separates human review/approval from operational task activation.
+ */
+export interface ActivationRequest {
+  proposalId: string;
+  meetingId: string;
+  pageId: string;
+  expectedVersion: number;
+  expectedHash: string;
+  actorContext: UntrustedActorContext;
 }
 
 /**

@@ -1,5 +1,6 @@
 import crypto from "crypto";
 import type { TaskProposal } from "../../contracts/task-proposal.js";
+import { computeCanonicalProposalHash } from "../../engine/canonical-hash.js";
 import type {
   ResolvedTasksSchemaMapping,
   NotionBlockObject,
@@ -37,6 +38,7 @@ export interface SerializedNotionProposal {
   externalProposalId: string;
   proposalVersion: number;
   managedFieldsHash: string;
+  canonicalProposalHash: string;
   snapshot: ManagedFieldsSnapshot;
 }
 
@@ -234,6 +236,10 @@ export class NotionProposalSerializer {
       reviewStatus: proposal.reviewStatus,
     };
     const managedFieldsHash = computeManagedFieldsHash(snapshot);
+    const canonicalProposalHash = computeCanonicalProposalHash(proposal, {
+      meetingId,
+      sourceVersion: proposalVersion,
+    });
 
     if (mapping.mappedFields.proposalHash) {
       const propName = mapping.mappedFields.proposalHash.propertyName;
@@ -269,6 +275,7 @@ export class NotionProposalSerializer {
       externalProposalId,
       proposalVersion,
       managedFieldsHash,
+      canonicalProposalHash,
       snapshot,
     };
   }

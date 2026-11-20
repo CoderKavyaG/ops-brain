@@ -21,6 +21,8 @@ const DEFAULT_CANDIDATE_NAMES: Record<ProposalFieldKey, string[]> = {
   proposalVersion: ["Proposal Version", "Version", "proposal_version"],
   proposalHash: ["Proposal Hash", "Managed Hash", "Content Hash", "Sync Hash", "proposal_hash"],
   ambiguityFlags: ["Ambiguity Flags", "Flags", "Review Flags", "ambiguity_flags"],
+  reviewedBy: ["Reviewed By", "Approved By", "Reviewer", "reviewed_by"],
+  reviewedAt: ["Reviewed At", "Approved At", "Review Date", "reviewed_at"],
 };
 
 const EXECUTION_STATUS_KEYWORDS = [
@@ -306,6 +308,32 @@ export class TasksSchemaInspector {
       "ambiguityFlags",
       userConfig.ambiguityFlagsField,
       ["multi_select", "rich_text"],
+      schemaProperties,
+      mappedFields,
+      unsupportedFields,
+      diagnostics,
+      claimedProperties,
+      userConfig
+    );
+
+    // 12. Reviewed By Property Check (supports 'people', 'rich_text')
+    this.inspectField(
+      "reviewedBy",
+      userConfig.reviewedByField,
+      ["people", "rich_text"],
+      schemaProperties,
+      mappedFields,
+      unsupportedFields,
+      diagnostics,
+      claimedProperties,
+      userConfig
+    );
+
+    // 13. Reviewed At Property Check (supports 'date', 'rich_text')
+    this.inspectField(
+      "reviewedAt",
+      userConfig.reviewedAtField,
+      ["date", "rich_text"],
       schemaProperties,
       mappedFields,
       unsupportedFields,

@@ -1,13 +1,16 @@
 import type { NotionApiClient } from "../integrations/notion/client.js";
 import { NotionApiError } from "../integrations/notion/client.js";
 import type { ResolvedTasksSchemaMapping } from "../integrations/notion/types.js";
-import type {
-  ProposalLifecycleState,
-  AuthenticatedActor,
-  ActorAuthenticator,
-  ApprovalRequest,
-  AuditLogEntry,
-  TransitionResult,
+import {
+  DisabledProductionAuthenticator,
+  type ProposalLifecycleState,
+  type AuthenticatedActor,
+  type ActorAuthenticator,
+  type UntrustedActorContext,
+  type ApprovalRequest,
+  type ActivationRequest,
+  type AuditLogEntry,
+  type TransitionResult,
 } from "./types.js";
 
 function extractPlainText(prop: any): string | null {
@@ -38,36 +41,49 @@ function extractStatusName(prop: any): string | null {
 }
 
 /**
- * State Transition Engine for Ops Brain Task Proposals (Milestone 7.3).
- * Enforces all 14 security and operational invariants:
- *  - Strict authenticated human actor verification (no bot or unauthenticated approvals)
- *  - Re-fetching live Notion page before transition
- *  - Exact version and proposal hash binding
- *  - Human edit invalidation (conflicts)
- *  - Idempotent approval and replay protection
- *  - Reconcilable write states on network timeout
- *  - Full immutable audit logging
+ * State Transition Engine for Ops Brain Task Proposals (Milestones 7.3 & 7.3.1).
+ *
+ * Implements strict state transitions, security boundary enforcement, and operational invariants:
+ *  1. Hardened Actor Boundary: Untrusted caller context must be authenticated by a trusted authenticator.
+ *     Callers cannot inject trusted boolean authorization flags. Production fails closed by default.
+ *  2. Separation of Concerns: Approval (READY_FOR_APPROVAL -> APPROVED / REJECTED) is strictly decoupled
+ *     from Task Activation (APPROVED -> ACTIVE). Activation requires dedicated execution status properties.
+ *  3. Canonical Content Hash: Verifies live page hash against the deterministic hash of all execution-relevant
+ *     contract fields (dependencies, owner, date, description, evidence, etc.), excluding mutable status.
+ *  4. Read-Update Race Honesty: Notion REST API lacks atomic Compare-And-Swap (CAS). The engine re-fetches
+ *     and verifies the page post-write to detect concurrent human edits or write races.
+ *  5. Replay Protection & Storage Honesty: In-memory audit log and replay cache are explicitly documented as
+ *     prototype-only. Across restarts, idempotency and replay safety are anchored directly in live Notion page state.
  */
 export class StateTransitionEngine {
   private readonly client: NotionApiClient;
   private readonly authenticator: ActorAuthenticator;
   private readonly schemaMapping?: ResolvedTasksSchemaMapping;
 
+  /**
+   * Prototype-only in-memory storage.
+   * NOTE: In a multi-worker or persistent production deployment, this in-memory log and replay
+   * cache must be backed by a durable persistent store. Replay protection across process restarts
+   * is guaranteed by reading the live Notion page version, status, and proposal hash.
+   */
   private readonly auditLog: AuditLogEntry[] = [];
   private readonly processedApprovals = new Map<string, TransitionResult>();
+  private readonly processedActivations = new Map<string, TransitionResult>();
 
   constructor(options: {
     client: NotionApiClient;
-    authenticator: ActorAuthenticator;
+    authenticator?: ActorAuthenticator;
     schemaMapping?: ResolvedTasksSchemaMapping;
   }) {
     this.client = options.client;
-    this.authenticator = options.authenticator;
+    // Default to DisabledProductionAuthenticator to fail closed in production without configured provider
+    this.authenticator = options.authenticator ?? new DisabledProductionAuthenticator();
     this.schemaMapping = options.schemaMapping;
   }
 
   /**
    * Processes a human approval or rejection request.
+   * Transitions review status from READY_FOR_APPROVAL to APPROVED or REJECTED.
    */
   async processApproval(request: ApprovalRequest): Promise<TransitionResult> {
     const diagnostics: Array<{ level: "INFO" | "WARNING" | "ERROR"; message: string }> = [];
@@ -75,7 +91,7 @@ export class StateTransitionEngine {
     const eventId = `audit-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const idempotencyKey = `${request.proposalId}:v${request.expectedVersion}:${request.action}`;
 
-    // 1. Invariant 1: Actor Authentication & Permission Verification
+    // 1. Authenticate Actor Boundary
     let actor: AuthenticatedActor;
     try {
       actor = await this.authenticator.authenticate(request.actorContext);
@@ -103,7 +119,7 @@ export class StateTransitionEngine {
         actor.actorName || "Unauthenticated",
         actor.authMethod,
         "MISSING_ACTOR_IDENTITY",
-        "Approval request lacks an authenticated human actor identity.",
+        "Approval request lacks an authenticated human actor identity. Production approval requires a verified identity provider.",
         diagnostics
       );
     }
@@ -122,17 +138,17 @@ export class StateTransitionEngine {
       );
     }
 
-    // 2. Invariant 10: Idempotency & Replay Protection
+    // 2. In-Memory Idempotency Cache Check (Fast path)
     const priorResult = this.processedApprovals.get(idempotencyKey);
     if (priorResult) {
       diagnostics.push({
         level: "INFO",
-        message: `Idempotent duplicate event detected for proposal ${request.proposalId} (v${request.expectedVersion}). Returning prior result.`,
+        message: `Idempotent duplicate event detected for proposal ${request.proposalId} (v${request.expectedVersion}). Returning prior cached result.`,
       });
       return priorResult;
     }
 
-    // 3. Invariant 5: Re-fetch current Notion page from Notion API
+    // 3. Re-fetch current live Notion page from Notion API
     let page: any;
     try {
       page = await this.client.getPage(request.pageId);
@@ -153,10 +169,11 @@ export class StateTransitionEngine {
       );
     }
 
-    // Extract current properties from live Notion page
     const liveProps = page.properties ?? {};
     const reviewStatusPropName =
       this.schemaMapping?.mappedFields?.reviewStatus?.propertyName ?? "Review Status";
+    const reviewStatusPropType =
+      this.schemaMapping?.mappedFields?.reviewStatus?.propertyType ?? "status";
     const proposalVerPropName =
       this.schemaMapping?.mappedFields?.proposalVersion?.propertyName ?? "Proposal Version";
     const proposalHashPropName =
@@ -166,47 +183,49 @@ export class StateTransitionEngine {
     const liveVersion = extractNumber(liveProps[proposalVerPropName]) ?? 1;
     const liveHash = extractPlainText(liveProps[proposalHashPropName]);
 
-    // Map live status to canonical lifecycle state
     const currentState = this.mapToLifecycleState(liveStatus);
 
-    // 4. Invariant 10 & 7: Check if already approved or active (Idempotent success)
+    // 4. Check if already approved (Replay safety across restarts)
     if (request.action === "APPROVE" && (currentState === "APPROVED" || currentState === "ACTIVE")) {
-      diagnostics.push({
-        level: "INFO",
-        message: `Proposal ${request.proposalId} is already in state '${currentState}'. Idempotent approval confirmed.`,
-      });
-      const auditEntry: AuditLogEntry = {
-        id: eventId,
-        timestamp,
-        proposalId: request.proposalId,
-        meetingId: request.meetingId,
-        pageId: request.pageId,
-        fromState: currentState,
-        toState: currentState,
-        expectedVersion: request.expectedVersion,
-        expectedHash: request.expectedHash,
-        actorId: actor.actorId,
-        actorName: actor.actorName,
-        authMethod: actor.authMethod,
-        action: "APPROVE",
-        success: true,
-      };
-      this.auditLog.push(auditEntry);
-      const res: TransitionResult = {
-        success: true,
-        proposalId: request.proposalId,
-        pageId: request.pageId,
-        previousState: currentState,
-        newState: currentState,
-        version: liveVersion,
-        auditEntry,
-        diagnostics,
-      };
-      this.processedApprovals.set(idempotencyKey, res);
-      return res;
+      // Confirm live version and hash match expected approval state
+      if (liveVersion === request.expectedVersion && (!liveHash || liveHash === request.expectedHash)) {
+        diagnostics.push({
+          level: "INFO",
+          message: `Proposal ${request.proposalId} is already in state '${currentState}' on Notion page with matching version and hash. Idempotent approval confirmed across instances.`,
+        });
+        const auditEntry: AuditLogEntry = {
+          id: eventId,
+          timestamp,
+          proposalId: request.proposalId,
+          meetingId: request.meetingId,
+          pageId: request.pageId,
+          fromState: currentState,
+          toState: currentState,
+          expectedVersion: request.expectedVersion,
+          expectedHash: request.expectedHash,
+          actorId: actor.actorId,
+          actorName: actor.actorName,
+          authMethod: actor.authMethod,
+          action: "APPROVE",
+          success: true,
+        };
+        this.auditLog.push(auditEntry);
+        const res: TransitionResult = {
+          success: true,
+          proposalId: request.proposalId,
+          pageId: request.pageId,
+          previousState: currentState,
+          newState: currentState,
+          version: liveVersion,
+          auditEntry,
+          diagnostics,
+        };
+        this.processedApprovals.set(idempotencyKey, res);
+        return res;
+      }
     }
 
-    // 5. Invariant 7: Permitted State Check
+    // 5. Permitted State Check
     if (currentState === "NEEDS_CLARIFICATION") {
       return this.recordFailure(
         eventId,
@@ -252,7 +271,7 @@ export class StateTransitionEngine {
       );
     }
 
-    // 6. Invariant 8 & 3: Stale proposal version check
+    // 6. Stale proposal version check
     if (liveVersion > request.expectedVersion) {
       return this.recordFailure(
         eventId,
@@ -283,7 +302,7 @@ export class StateTransitionEngine {
       );
     }
 
-    // 7. Invariant 4, 6 & 9: Proposal content hash verification (Human edit detection after review)
+    // 7. Canonical proposal content hash verification (Human edit detection prior to approval)
     if (liveHash && liveHash !== request.expectedHash) {
       return this.recordFailure(
         eventId,
@@ -299,36 +318,69 @@ export class StateTransitionEngine {
       );
     }
 
-    // 8. Execute State Transition in Notion
+    // 8. Build State Transition Payload in Notion
     const targetState: ProposalLifecycleState =
       request.action === "APPROVE" ? "APPROVED" : "REJECTED";
     const targetNotionStatusName =
       targetState === "APPROVED" ? "Approved" : "Rejected";
 
-    const updatePayload: Record<string, unknown> = {
-      [reviewStatusPropName]: { status: { name: targetNotionStatusName } },
-    };
+    const updatePayload: Record<string, unknown> = {};
 
-    // If approving and an execution status property exists, transition execution status to "Not Started"
-    const execStatusPropName =
-      this.schemaMapping?.mappedFields?.executionStatus?.propertyName;
-    if (request.action === "APPROVE" && execStatusPropName) {
-      updatePayload[execStatusPropName] = { status: { name: "Not Started" } };
+    if (reviewStatusPropType === "select") {
+      updatePayload[reviewStatusPropName] = { select: { name: targetNotionStatusName } };
+    } else {
+      updatePayload[reviewStatusPropName] = { status: { name: targetNotionStatusName } };
     }
 
+    // When approving, initialize execution status to "Not Started" if distinct property exists
+    const execStatusProp = this.schemaMapping?.mappedFields?.executionStatus;
+    if (request.action === "APPROVE" && execStatusProp) {
+      if (execStatusProp.propertyType === "select") {
+        updatePayload[execStatusProp.propertyName] = { select: { name: "Not Started" } };
+      } else {
+        updatePayload[execStatusProp.propertyName] = { status: { name: "Not Started" } };
+      }
+    }
+
+    // Record review metadata on page if schema properties exist
+    const reviewedByProp = this.schemaMapping?.mappedFields?.reviewedBy;
+    if (reviewedByProp && reviewedByProp.propertyType === "rich_text") {
+      updatePayload[reviewedByProp.propertyName] = {
+        rich_text: [
+          {
+            type: "text",
+            plain_text: `${actor.actorName} (${actor.actorId})`,
+            text: { content: `${actor.actorName} (${actor.actorId})` },
+          },
+        ],
+      };
+    }
+
+    const reviewedAtProp = this.schemaMapping?.mappedFields?.reviewedAt;
+    if (reviewedAtProp) {
+      if (reviewedAtProp.propertyType === "date") {
+        updatePayload[reviewedAtProp.propertyName] = { date: { start: timestamp } };
+      } else if (reviewedAtProp.propertyType === "rich_text") {
+        updatePayload[reviewedAtProp.propertyName] = {
+          rich_text: [
+            { type: "text", plain_text: timestamp, text: { content: timestamp } },
+          ],
+        };
+      }
+    }
+
+    // Execute PATCH to Notion
     try {
       await this.client.updatePage(request.pageId, {
         properties: updatePayload,
       });
     } catch (err: unknown) {
-      // Invariant 13: Handle write timeout and uncertain write state
       if (err instanceof NotionApiError && err.statusCode === 408) {
         diagnostics.push({
           level: "WARNING",
           message: `Notion update timed out during transition to '${targetState}'. Reconciling current status...`,
         });
 
-        // Reconcile by re-checking page
         try {
           const checkPage = await this.client.getPage(request.pageId);
           const reconciledStatus = extractStatusName(checkPage.properties?.[reviewStatusPropName]);
@@ -384,7 +436,54 @@ export class StateTransitionEngine {
       }
     }
 
-    // 9. Invariant 12: Record successful transition in immutable audit log
+    // 9. Post-Write Race Verification (Honest handling of lack of atomic CAS in Notion)
+    try {
+      const verifyPage = await this.client.getPage(request.pageId);
+      const postProps = verifyPage.properties ?? {};
+      const postStatus = extractStatusName(postProps[reviewStatusPropName]);
+      const postHash = extractPlainText(postProps[proposalHashPropName]);
+
+      if (postStatus?.toLowerCase() !== targetNotionStatusName.toLowerCase()) {
+        const conflictMsg = `Concurrent write conflict: live page status is '${postStatus}' rather than written '${targetNotionStatusName}' (Notion lacks atomic compare-and-swap).`;
+        return this.recordFailure(
+          eventId,
+          timestamp,
+          request,
+          actor.actorId,
+          actor.actorName,
+          actor.authMethod,
+          "CONCURRENT_WRITE_CONFLICT",
+          conflictMsg,
+          diagnostics,
+          "CONFLICT"
+        );
+      }
+
+      if (postHash && postHash !== request.expectedHash) {
+        const conflictMsg = `Concurrent edit conflict: live page content hash changed from '${request.expectedHash}' to '${postHash}' during update window.`;
+        return this.recordFailure(
+          eventId,
+          timestamp,
+          request,
+          actor.actorId,
+          actor.actorName,
+          actor.authMethod,
+          "CONCURRENT_EDIT_CONFLICT",
+          conflictMsg,
+          diagnostics,
+          "CONFLICT"
+        );
+      }
+    } catch (verifyErr) {
+      diagnostics.push({
+        level: "WARNING",
+        message: `Post-write verification check could not be completed: ${
+          verifyErr instanceof Error ? verifyErr.message : String(verifyErr)
+        }`,
+      });
+    }
+
+    // 10. Record successful transition in immutable audit log
     const auditEntry: AuditLogEntry = {
       id: eventId,
       timestamp,
@@ -416,6 +515,353 @@ export class StateTransitionEngine {
     };
 
     this.processedApprovals.set(idempotencyKey, result);
+    return result;
+  }
+
+  /**
+   * Activates an already approved task proposal (Milestone 7.3.1).
+   * Strictly separates review approval from operational execution activation.
+   *
+   * Verifies:
+   *  - Review status is already APPROVED
+   *  - Expected version and proposal hash match live page
+   *  - Schema provides a distinct execution status property (fails closed if only single status exists)
+   *  - Transitions execution status from initial ("Not Started") to active ("In Progress")
+   *  - Preserves review status as APPROVED
+   */
+  async activateTask(request: ActivationRequest): Promise<TransitionResult> {
+    const diagnostics: Array<{ level: "INFO" | "WARNING" | "ERROR"; message: string }> = [];
+    const timestamp = new Date().toISOString();
+    const eventId = `audit-act-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const idempotencyKey = `${request.proposalId}:v${request.expectedVersion}:ACTIVATE`;
+
+    // 1. Authenticate Actor Boundary
+    let actor: AuthenticatedActor;
+    try {
+      actor = await this.authenticator.authenticate(request.actorContext);
+    } catch (authErr) {
+      const errorMsg = `Actor authentication failed: ${authErr instanceof Error ? authErr.message : String(authErr)}`;
+      return this.recordFailure(
+        eventId,
+        timestamp,
+        { ...request, action: "APPROVE" },
+        "UNAUTHENTICATED",
+        "UNAUTHENTICATED",
+        "UNAUTHENTICATED",
+        "MISSING_ACTOR_IDENTITY",
+        errorMsg,
+        diagnostics
+      );
+    }
+
+    if (actor.authMethod === "UNAUTHENTICATED" || !actor.actorId) {
+      return this.recordFailure(
+        eventId,
+        timestamp,
+        { ...request, action: "APPROVE" },
+        actor.actorId || "ANONYMOUS",
+        actor.actorName || "Unauthenticated",
+        actor.authMethod,
+        "MISSING_ACTOR_IDENTITY",
+        "Activation request lacks an authenticated human actor identity.",
+        diagnostics
+      );
+    }
+
+    if (!actor.isAuthorizedReviewer) {
+      return this.recordFailure(
+        eventId,
+        timestamp,
+        { ...request, action: "APPROVE" },
+        actor.actorId,
+        actor.actorName,
+        actor.authMethod,
+        "UNAUTHORIZED_ACTOR",
+        `Actor '${actor.actorId}' (${actor.actorName}) is not authorized to activate tasks.`,
+        diagnostics
+      );
+    }
+
+    // 2. Schema Separation Check: Verify schema provides distinct execution status property
+    const reviewStatusProp = this.schemaMapping?.mappedFields?.reviewStatus;
+    const execStatusProp = this.schemaMapping?.mappedFields?.executionStatus;
+
+    if (!execStatusProp) {
+      const errorMsg =
+        "Cannot activate task: Tasks schema lacks a distinct 'executionStatus' property. Overloading a single status property for both review and execution is disallowed to prevent corrupting review state.";
+      return this.recordFailure(
+        eventId,
+        timestamp,
+        { ...request, action: "APPROVE" },
+        actor.actorId,
+        actor.actorName,
+        actor.authMethod,
+        "SCHEMA_LACKS_EXECUTION_STATUS",
+        errorMsg,
+        diagnostics,
+        "APPROVED"
+      );
+    }
+
+    if (
+      reviewStatusProp &&
+      execStatusProp.propertyName.toLowerCase() === reviewStatusProp.propertyName.toLowerCase()
+    ) {
+      const errorMsg = `Cannot activate task: 'reviewStatus' and 'executionStatus' are mapped to the same property ("${execStatusProp.propertyName}"). Overloading is disallowed.`;
+      return this.recordFailure(
+        eventId,
+        timestamp,
+        { ...request, action: "APPROVE" },
+        actor.actorId,
+        actor.actorName,
+        actor.authMethod,
+        "AMBIGUOUS_STATUS_OVERLOAD",
+        errorMsg,
+        diagnostics,
+        "APPROVED"
+      );
+    }
+
+    // 3. In-Memory Idempotency Cache Check
+    const priorResult = this.processedActivations.get(idempotencyKey);
+    if (priorResult) {
+      diagnostics.push({
+        level: "INFO",
+        message: `Idempotent duplicate activation detected for proposal ${request.proposalId}. Returning cached result.`,
+      });
+      return priorResult;
+    }
+
+    // 4. Re-fetch current live Notion page
+    let page: any;
+    try {
+      page = await this.client.getPage(request.pageId);
+    } catch (pageErr) {
+      const errorMsg = `Failed to re-fetch live Notion page ${request.pageId}: ${
+        pageErr instanceof Error ? pageErr.message : String(pageErr)
+      }`;
+      return this.recordFailure(
+        eventId,
+        timestamp,
+        { ...request, action: "APPROVE" },
+        actor.actorId,
+        actor.actorName,
+        actor.authMethod,
+        "NOTION_FETCH_ERROR",
+        errorMsg,
+        diagnostics
+      );
+    }
+
+    const liveProps = page.properties ?? {};
+    const reviewStatusPropName = reviewStatusProp?.propertyName ?? "Review Status";
+    const execStatusPropName = execStatusProp.propertyName;
+    const proposalVerPropName =
+      this.schemaMapping?.mappedFields?.proposalVersion?.propertyName ?? "Proposal Version";
+    const proposalHashPropName =
+      this.schemaMapping?.mappedFields?.proposalHash?.propertyName ?? "Proposal Hash";
+
+    const liveReviewStatus = extractStatusName(liveProps[reviewStatusPropName]) ?? "Ready for Approval";
+    const liveExecStatus = extractStatusName(liveProps[execStatusPropName]);
+    const liveVersion = extractNumber(liveProps[proposalVerPropName]) ?? 1;
+    const liveHash = extractPlainText(liveProps[proposalHashPropName]);
+
+    const currentReviewState = this.mapToLifecycleState(liveReviewStatus);
+
+    // 5. Version and Hash Verification
+    if (liveVersion !== request.expectedVersion) {
+      return this.recordFailure(
+        eventId,
+        timestamp,
+        { ...request, action: "APPROVE" },
+        actor.actorId,
+        actor.actorName,
+        actor.authMethod,
+        "VERSION_MISMATCH",
+        `Activation expected version v${request.expectedVersion}, but live Notion page is at v${liveVersion}.`,
+        diagnostics,
+        currentReviewState
+      );
+    }
+
+    if (liveHash && liveHash !== request.expectedHash) {
+      return this.recordFailure(
+        eventId,
+        timestamp,
+        { ...request, action: "APPROVE" },
+        actor.actorId,
+        actor.actorName,
+        actor.authMethod,
+        "MODIFIED_PROPOSAL_HASH",
+        `Live page content hash (${liveHash}) does not match expected hash (${request.expectedHash}). Activation aborted due to modified proposal.`,
+        diagnostics,
+        "CONFLICT"
+      );
+    }
+
+    // 6. Review State Precondition: Must already be APPROVED
+    if (currentReviewState !== "APPROVED") {
+      return this.recordFailure(
+        eventId,
+        timestamp,
+        { ...request, action: "APPROVE" },
+        actor.actorId,
+        actor.actorName,
+        actor.authMethod,
+        "PRECONDITION_FAILED",
+        `Task proposal cannot be activated: Review status is '${currentReviewState}'. Task must be explicitly APPROVED by a human reviewer prior to activation.`,
+        diagnostics,
+        currentReviewState
+      );
+    }
+
+    // 7. Execution Status Idempotency & Precondition Check
+    if (liveExecStatus && (liveExecStatus.toLowerCase().includes("in progress") || liveExecStatus.toLowerCase() === "active")) {
+      diagnostics.push({
+        level: "INFO",
+        message: `Task ${request.proposalId} is already active on live page (executionStatus: '${liveExecStatus}'). Idempotent activation confirmed.`,
+      });
+      const auditEntry: AuditLogEntry = {
+        id: eventId,
+        timestamp,
+        proposalId: request.proposalId,
+        meetingId: request.meetingId,
+        pageId: request.pageId,
+        fromState: "APPROVED",
+        toState: "ACTIVE",
+        expectedVersion: request.expectedVersion,
+        expectedHash: request.expectedHash,
+        actorId: actor.actorId,
+        actorName: actor.actorName,
+        authMethod: actor.authMethod,
+        action: "ACTIVATE",
+        success: true,
+      };
+      this.auditLog.push(auditEntry);
+      const res: TransitionResult = {
+        success: true,
+        proposalId: request.proposalId,
+        pageId: request.pageId,
+        previousState: "APPROVED",
+        newState: "ACTIVE",
+        version: liveVersion,
+        auditEntry,
+        diagnostics,
+      };
+      this.processedActivations.set(idempotencyKey, res);
+      return res;
+    }
+
+    // 8. Execute Execution Status Transition in Notion
+    const targetExecStatusName = "In Progress";
+    const updatePayload: Record<string, unknown> = {};
+
+    if (execStatusProp.propertyType === "select") {
+      updatePayload[execStatusPropName] = { select: { name: targetExecStatusName } };
+    } else {
+      updatePayload[execStatusPropName] = { status: { name: targetExecStatusName } };
+    }
+
+    try {
+      await this.client.updatePage(request.pageId, {
+        properties: updatePayload,
+      });
+    } catch (err: unknown) {
+      const errorMsg = `Failed to transition execution status in Notion: ${
+        err instanceof Error ? err.message : String(err)
+      }`;
+      return this.recordFailure(
+        eventId,
+        timestamp,
+        { ...request, action: "APPROVE" },
+        actor.actorId,
+        actor.actorName,
+        actor.authMethod,
+        "NOTION_UPDATE_FAILED",
+        errorMsg,
+        diagnostics,
+        "APPROVED"
+      );
+    }
+
+    // 9. Post-Write Race Verification
+    try {
+      const verifyPage = await this.client.getPage(request.pageId);
+      const postProps = verifyPage.properties ?? {};
+      const postExecStatus = extractStatusName(postProps[execStatusPropName]);
+      const postReviewStatus = extractStatusName(postProps[reviewStatusPropName]);
+
+      if (postExecStatus?.toLowerCase() !== targetExecStatusName.toLowerCase()) {
+        const conflictMsg = `Concurrent write conflict during activation: execution status is '${postExecStatus}' rather than '${targetExecStatusName}'.`;
+        return this.recordFailure(
+          eventId,
+          timestamp,
+          { ...request, action: "APPROVE" },
+          actor.actorId,
+          actor.actorName,
+          actor.authMethod,
+          "CONCURRENT_WRITE_CONFLICT",
+          conflictMsg,
+          diagnostics,
+          "CONFLICT"
+        );
+      }
+
+      if (this.mapToLifecycleState(postReviewStatus ?? "") !== "APPROVED") {
+        const conflictMsg = `Concurrent modification detected: review status changed from APPROVED to '${postReviewStatus}' during activation.`;
+        return this.recordFailure(
+          eventId,
+          timestamp,
+          { ...request, action: "APPROVE" },
+          actor.actorId,
+          actor.actorName,
+          actor.authMethod,
+          "CONCURRENT_REVIEW_STATUS_CONFLICT",
+          conflictMsg,
+          diagnostics,
+          "CONFLICT"
+        );
+      }
+    } catch (verifyErr) {
+      diagnostics.push({
+        level: "WARNING",
+        message: `Post-activation verification check could not be completed: ${
+          verifyErr instanceof Error ? verifyErr.message : String(verifyErr)
+        }`,
+      });
+    }
+
+    // 10. Record in Audit Log
+    const auditEntry: AuditLogEntry = {
+      id: eventId,
+      timestamp,
+      proposalId: request.proposalId,
+      meetingId: request.meetingId,
+      pageId: request.pageId,
+      fromState: "APPROVED",
+      toState: "ACTIVE",
+      expectedVersion: request.expectedVersion,
+      expectedHash: request.expectedHash,
+      actorId: actor.actorId,
+      actorName: actor.actorName,
+      authMethod: actor.authMethod,
+      action: "ACTIVATE",
+      success: true,
+    };
+    this.auditLog.push(auditEntry);
+
+    const result: TransitionResult = {
+      success: true,
+      proposalId: request.proposalId,
+      pageId: request.pageId,
+      previousState: "APPROVED",
+      newState: "ACTIVE",
+      version: liveVersion,
+      auditEntry,
+      diagnostics,
+    };
+
+    this.processedActivations.set(idempotencyKey, result);
     return result;
   }
 

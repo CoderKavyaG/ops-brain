@@ -89,40 +89,25 @@ export class NotionApiClient {
   }
 
   /**
-   * Queries pages in a data source or database.
+   * Queries pages in a data source (API 2026-03-11).
    * Under Notion API 2026-03-11, queries target /v1/data_sources/{id}/query.
-   * Falls back to /v1/databases/{id}/query if querying a database container.
+   * A 404 must be surfaced as a resource/access/ID error, not interpreted
+   * as permission to switch endpoint models.
    */
   async queryDataSource(
-    dataSourceOrDbId: string,
+    dataSourceId: string,
     filterPayload: Record<string, unknown> = {}
   ): Promise<{ results: NotionPageResponse[]; has_more: boolean; next_cursor: string | null }> {
-    const cleanId = dataSourceOrDbId.replace(/-/g, "");
+    const cleanId = dataSourceId.replace(/-/g, "");
     const dsUrl = `${this.baseUrl}/data_sources/${cleanId}/query`;
-    try {
-      return await this.request<{
-        results: NotionPageResponse[];
-        has_more: boolean;
-        next_cursor: string | null;
-      }>(dsUrl, {
-        method: "POST",
-        body: JSON.stringify(filterPayload),
-      });
-    } catch (err: unknown) {
-      if (err instanceof NotionApiError && err.statusCode === 404) {
-        // Fallback to database endpoint if ID refers to database container
-        const dbUrl = `${this.baseUrl}/databases/${cleanId}/query`;
-        return this.request<{
-          results: NotionPageResponse[];
-          has_more: boolean;
-          next_cursor: string | null;
-        }>(dbUrl, {
-          method: "POST",
-          body: JSON.stringify(filterPayload),
-        });
-      }
-      throw err;
-    }
+    return this.request<{
+      results: NotionPageResponse[];
+      has_more: boolean;
+      next_cursor: string | null;
+    }>(dsUrl, {
+      method: "POST",
+      body: JSON.stringify(filterPayload),
+    });
   }
 
   /**
