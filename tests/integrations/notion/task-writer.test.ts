@@ -291,4 +291,143 @@ describe("NotionTaskWriter", () => {
     expect(result.proposals[0].status).toBe("FAILED");
     expect(result.proposals[1].status).toBe("CREATED");
   });
+
+  it("Scenario 3: preserves human edits to draft title and due date when newer version arrives", async () => {
+    let updatePageCalls = 0;
+
+    // The page as currently edited by a human in Notion:
+    // Status is still draft ("Ready for Approval"), but Title and Due Date were modified by a human.
+    const humanEditedNotionPage: NotionPageResponse = {
+      id: "page-human-edited-draft",
+      created_time: "2026-11-20T10:00:00.000Z",
+      last_edited_time: "2026-11-20T10:30:00.000Z",
+      parent: { type: "data_source_id", data_source_id: "ds-tasks-789" },
+      archived: false,
+      properties: {
+        "Task Name": {
+          type: "title",
+          title: [{ plain_text: "Complete revised database schema migration (Human Edits)" }],
+        },
+        "Due Date": {
+          type: "date",
+          date: { start: "2026-11-28" },
+        },
+        "Review Status": {
+          type: "status",
+          status: { id: "opt-1", name: "Ready for Approval" },
+        },
+        "Proposal ID": {
+          type: "rich_text",
+          rich_text: [{ plain_text: "meet-exec-101:PROP-1" }],
+        },
+        "Proposal Version": {
+          type: "number",
+          number: 1,
+        },
+      },
+    };
+
+    const mockClient = new NotionApiClient({
+      apiKey: "secret_test_token_12345",
+      fetchFn: vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+        const urlStr = url.toString();
+        if (urlStr.includes("/query")) {
+          return new Response(
+            JSON.stringify({
+              results: [humanEditedNotionPage],
+              has_more: false,
+              next_cursor: null,
+            }),
+            { status: 200 }
+          );
+        }
+        if (urlStr.includes("/databases/")) {
+          return new Response(JSON.stringify(sampleTasksDatabaseResponse), { status: 200 });
+        }
+        if (urlStr.includes("/data_sources/")) {
+          return new Response(JSON.stringify(sampleTasksDataSourceResponse), { status: 200 });
+        }
+        if (urlStr.includes("/pages/") && init?.method === "PATCH") {
+          updatePageCalls++;
+          return new Response(JSON.stringify(humanEditedNotionPage), { status: 200 });
+        }
+        if (urlStr.includes("/pages/page-human-edited-draft") || (urlStr.includes("/pages/") && (!init || !init.method || init.method === "GET"))) {
+          return new Response(JSON.stringify(humanEditedNotionPage), { status: 200 });
+        }
+        return new Response("Not found", { status: 404 });
+      }) as any,
+    });
+
+    const writer = new NotionTaskWriter({ client: mockClient });
+    // Register the v1 snapshot that Ops Brain originally created
+    writer.registerExistingProposal(
+      "meet-exec-101:PROP-1",
+      "page-human-edited-draft",
+      1,
+      false,
+      undefined,
+      {
+        title: "Complete database schema migration",
+        dueDate: "2026-11-24",
+        assigneeId: "usr-alice",
+        projectId: "proj-infra",
+        reviewStatus: "READY_FOR_APPROVAL",
+      }
+    );
+
+    // v2 arrives
+    const result = await writer.writeProposalBatch({
+      proposals: [sampleTaskProposalForWriteBack],
+      meetingId: "meet-exec-101",
+      databaseId: "db-tasks-456",
+      proposalVersion: 2,
+    });
+
+    // Human changes must NOT be overwritten
+    expect(result.conflicts).toBe(1);
+    expect(result.updated).toBe(0);
+    expect(updatePageCalls).toBe(0);
+    expect(result.proposals[0].status).toBe("CONFLICT_PRESERVED_HUMAN_EDIT");
+    expect(
+      result.proposals[0].diagnostics.some((d) =>
+        d.message.includes("Human modified draft fields in Notion")
+      )
+    ).toBe(true);
+  });
+
+  it("fails explicitly when database container exposes no data sources under API 2026-03-11", async () => {
+    const mockClient = new NotionApiClient({
+      apiKey: "secret_test_token_12345",
+      fetchFn: vi.fn(async (url: string | URL | Request) => {
+        const urlStr = url.toString();
+        if (urlStr.includes("/databases/")) {
+          // Returns database with no data sources
+          return new Response(
+            JSON.stringify({
+              id: "db-no-ds",
+              title: [{ plain_text: "Legacy Database Without Data Sources" }],
+              data_sources: [],
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response("Not found", { status: 404 });
+      }) as any,
+    });
+
+    const writer = new NotionTaskWriter({ client: mockClient });
+    const result = await writer.writeProposalBatch({
+      proposals: [sampleTaskProposalForWriteBack],
+      meetingId: "meet-exec-101",
+      databaseId: "db-no-ds",
+    });
+
+    expect(result.failed).toBe(1);
+    expect(result.proposals[0].status).toBe("FAILED");
+    expect(
+      result.diagnostics.some((d) =>
+        d.message.includes("does not expose any data sources under Notion API 2026-03-11")
+      )
+    ).toBe(true);
+  });
 });

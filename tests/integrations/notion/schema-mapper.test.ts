@@ -102,4 +102,109 @@ describe("TasksSchemaInspector", () => {
     expect(result.mappedFields.title?.propertyName).toBe("Custom Headline");
     expect(result.mappedFields.assignee?.propertyName).toBe("Custom Lead");
   });
+
+  it("prevents one property from accidentally mapping to two logical fields", () => {
+    const singleStatusSchema = {
+      "Task Name": { id: "p1", name: "Task Name", type: "title" },
+      Status: {
+        id: "p2",
+        name: "Status",
+        type: "status",
+        status: {
+          options: [
+            { id: "o1", name: "Not Started" },
+            { id: "o2", name: "In Progress" },
+            { id: "o3", name: "Done" },
+          ],
+        },
+      },
+    };
+
+    // User explicitly attempts to map both executionStatus and reviewStatus to "Status"
+    const result = inspector.inspectAndResolveMapping("ds-1", "db-1", singleStatusSchema as any, {
+      executionStatusField: "Status",
+      reviewStatusField: "Status",
+    });
+
+    expect(result.mappedFields.executionStatus?.propertyName).toBe("Status");
+    expect(result.mappedFields.reviewStatus).toBeUndefined();
+    expect(
+      result.diagnostics.some(
+        (d) =>
+          d.level === "ERROR" &&
+          d.message.includes('Property "Status" is already claimed by logical field \'executionStatus\'')
+      )
+    ).toBe(true);
+  });
+
+  it("disambiguates generic Status property using option semantics", () => {
+    const reviewStatusSchema = {
+      "Task Name": { id: "p1", name: "Task Name", type: "title" },
+      Status: {
+        id: "p2",
+        name: "Status",
+        type: "status",
+        status: {
+          options: [
+            { id: "o1", name: "Draft" },
+            { id: "o2", name: "Ready for Approval" },
+            { id: "o3", name: "Approved" },
+          ],
+        },
+      },
+    };
+
+    // Auto-discovery without userConfig: Status has review options, so it maps to reviewStatus, not executionStatus
+    const result = inspector.inspectAndResolveMapping("ds-1", "db-1", reviewStatusSchema as any);
+
+    expect(result.mappedFields.reviewStatus?.propertyName).toBe("Status");
+    expect(result.mappedFields.executionStatus).toBeUndefined();
+  });
+
+  it("flags warning and requires explicit configuration when generic Status options are ambiguous", () => {
+    const ambiguousSchema = {
+      "Task Name": { id: "p1", name: "Task Name", type: "title" },
+      Status: {
+        id: "p2",
+        name: "Status",
+        type: "status",
+        status: {
+          options: [
+            { id: "o1", name: "Phase 1" },
+            { id: "o2", name: "Phase 2" },
+          ],
+        },
+      },
+    };
+
+    const result = inspector.inspectAndResolveMapping("ds-1", "db-1", ambiguousSchema as any);
+
+    expect(result.mappedFields.executionStatus).toBeUndefined();
+    expect(result.mappedFields.reviewStatus).toBeUndefined();
+    expect(
+      result.diagnostics.some(
+        (d) =>
+          d.level === "WARNING" &&
+          d.message.includes("Cannot safely distinguish execution vs review status without explicit configuration")
+      )
+    ).toBe(true);
+  });
+
+  it("warns when multiple candidate properties exist in schema for a single field", () => {
+    const multiCandidateSchema = {
+      "Task Name": { id: "p1", name: "Task Name", type: "title" },
+      Assignee: { id: "p2", name: "Assignee", type: "people" },
+      Owner: { id: "p3", name: "Owner", type: "people" },
+    };
+
+    const result = inspector.inspectAndResolveMapping("ds-1", "db-1", multiCandidateSchema as any);
+
+    expect(
+      result.diagnostics.some(
+        (d) =>
+          d.level === "WARNING" &&
+          d.message.includes("Multiple candidate properties found in schema for 'assignee'")
+      )
+    ).toBe(true);
+  });
 });

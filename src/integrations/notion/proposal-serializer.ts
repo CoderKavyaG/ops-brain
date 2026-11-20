@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import type { TaskProposal } from "../../contracts/task-proposal.js";
 import type {
   ResolvedTasksSchemaMapping,
@@ -17,11 +18,26 @@ export interface SerializationOptions {
   resolveNotionProjectId?: (projectId: string) => string | undefined;
 }
 
+export interface ManagedFieldsSnapshot {
+  title: string;
+  dueDate: string | null;
+  assigneeId: string | null;
+  projectId: string | null;
+  reviewStatus: string;
+}
+
+export function computeManagedFieldsHash(snapshot: ManagedFieldsSnapshot): string {
+  const raw = `${snapshot.title.trim().toLowerCase()}|${snapshot.dueDate ?? "null"}|${snapshot.assigneeId ?? "null"}|${snapshot.projectId ?? "null"}|${snapshot.reviewStatus}`;
+  return crypto.createHash("sha256").update(raw).digest("hex").slice(0, 16);
+}
+
 export interface SerializedNotionProposal {
   properties: Record<string, unknown>;
   children: NotionBlockObject[];
   externalProposalId: string;
   proposalVersion: number;
+  managedFieldsHash: string;
+  snapshot: ManagedFieldsSnapshot;
 }
 
 /**
@@ -119,7 +135,18 @@ export class NotionProposalSerializer {
         } else if (propConfig.propertyType === "select") {
           const optionName =
             proposal.project.rawMention ?? proposal.project.resolvedProjectId;
-          properties[propName] = { select: { name: optionName } };
+          const matchedOption = propConfig.options?.find(
+            (opt) => opt.toLowerCase() === optionName?.toLowerCase()
+          );
+          if (matchedOption) {
+            properties[propName] = { select: { name: matchedOption } };
+          } else if (!propConfig.options || propConfig.options.length === 0) {
+            // No options defined in reflection; fallback
+            properties[propName] = { select: { name: optionName } };
+          } else {
+            // Disallow creating unapproved select tags in Notion schema
+            properties[propName] = { select: null };
+          }
         } else if (propConfig.propertyType === "rich_text") {
           properties[propName] = {
             rich_text: toRichText(
@@ -139,17 +166,28 @@ export class NotionProposalSerializer {
           ? "Ready for Approval"
           : "Needs Clarification";
 
-      // Match against available options if defined
       const matchedOption = propConfig.options?.find(
         (opt) => opt.toLowerCase() === statusValue.toLowerCase()
-      ) ?? statusValue;
+      );
 
-      if (propConfig.propertyType === "status") {
-        properties[propName] = { status: { name: matchedOption } };
-      } else if (propConfig.propertyType === "select") {
-        properties[propName] = { select: { name: matchedOption } };
-      } else if (propConfig.propertyType === "multi_select") {
-        properties[propName] = { multi_select: [{ name: matchedOption }] };
+      if (matchedOption) {
+        if (propConfig.propertyType === "status") {
+          properties[propName] = { status: { name: matchedOption } };
+        } else if (propConfig.propertyType === "select") {
+          properties[propName] = { select: { name: matchedOption } };
+        } else if (propConfig.propertyType === "multi_select") {
+          properties[propName] = { multi_select: [{ name: matchedOption }] };
+        }
+      } else if (!propConfig.options || propConfig.options.length === 0) {
+        if (propConfig.propertyType === "status") {
+          properties[propName] = { status: { name: statusValue } };
+        } else if (propConfig.propertyType === "select") {
+          properties[propName] = { select: { name: statusValue } };
+        } else if (propConfig.propertyType === "multi_select") {
+          properties[propName] = { multi_select: [{ name: statusValue }] };
+        }
+      } else {
+        // Option does not exist in schema; do not write invalid option to prevent 400 validation error
       }
     }
 
@@ -159,7 +197,6 @@ export class NotionProposalSerializer {
       const propName = propConfig.propertyName;
 
       if (propConfig.propertyType === "relation" && meetingId) {
-        // If meetingId is a Notion page UUID
         const cleanMeetingId = meetingId.replace(/-/g, "");
         if (/^[0-9a-f]{32}$/i.test(cleanMeetingId)) {
           properties[propName] = { relation: [{ id: meetingId }] };
@@ -188,7 +225,22 @@ export class NotionProposalSerializer {
       }
     }
 
-    // 9. Ambiguity Flags
+    // 9. Snapshot Hash for Human Edit Protection
+    const snapshot: ManagedFieldsSnapshot = {
+      title: proposal.title,
+      dueDate: proposal.dueDate.status === "RESOLVED" ? proposal.dueDate.resolvedDate : null,
+      assigneeId: proposal.owner.status === "RESOLVED" ? proposal.owner.resolvedMemberId : null,
+      projectId: proposal.project.status === "RESOLVED" ? proposal.project.resolvedProjectId : null,
+      reviewStatus: proposal.reviewStatus,
+    };
+    const managedFieldsHash = computeManagedFieldsHash(snapshot);
+
+    if (mapping.mappedFields.proposalHash) {
+      const propName = mapping.mappedFields.proposalHash.propertyName;
+      properties[propName] = { rich_text: toRichText(managedFieldsHash) };
+    }
+
+    // 10. Ambiguity Flags
     if (mapping.mappedFields.ambiguityFlags && proposal.ambiguityFlags.length > 0) {
       const propConfig = mapping.mappedFields.ambiguityFlags;
       const propName = propConfig.propertyName;
@@ -204,30 +256,38 @@ export class NotionProposalSerializer {
     }
 
     // Build human-readable review content blocks
-    const children = this.buildPageContentBlocks(proposal, externalProposalId, proposalVersion);
+    const children = this.buildPageContentBlocks(
+      proposal,
+      externalProposalId,
+      proposalVersion,
+      managedFieldsHash
+    );
 
     return {
       properties,
       children,
       externalProposalId,
       proposalVersion,
+      managedFieldsHash,
+      snapshot,
     };
   }
 
   private buildPageContentBlocks(
     proposal: TaskProposal,
     externalProposalId: string,
-    proposalVersion: number
+    proposalVersion: number,
+    managedFieldsHash: string
   ): NotionBlockObject[] {
     const blocks: NotionBlockObject[] = [];
 
-    // Block 1: Review Callout Box with review status and ambiguity reasons
+    // Block 1: Review Callout Box with review status, hash, and ambiguity reasons
     const isReady = proposal.reviewStatus === "READY_FOR_APPROVAL";
     const statusHeader = isReady
       ? "READY FOR APPROVAL"
       : "NEEDS CLARIFICATION";
 
-    let calloutText = `Ops Brain Review Status: ${statusHeader}\nProposal ID: ${externalProposalId} (v${proposalVersion})`;
+    let calloutText = `Ops Brain Review Status: ${statusHeader}\nProposal ID: ${externalProposalId} (v${proposalVersion})\nSnapshot Hash: ${managedFieldsHash}\nNote: Human review and explicit confirmation are required before execution.`;
     if (proposal.isConditional) {
       calloutText += "\n⚠️ CONDITIONAL COMMITMENT: This task was identified as contingent upon an external event or approval.";
     }
@@ -294,7 +354,7 @@ export class NotionProposalSerializer {
       });
     }
 
-    // Block 4: Proposed Resolution Breakdown
+    // Block 4: Proposed Resolution Breakdown & Diagnostic Confidence Semantics
     blocks.push({
       id: "heading-summary",
       type: "heading_3",
@@ -319,6 +379,9 @@ export class NotionProposalSerializer {
         ? `Proposed Project: Project ID [${proposal.project.resolvedProjectId}] (Mention: "${proposal.project.rawMention}")`
         : `Proposed Project: ${proposal.project.status} (Mention: "${proposal.project.rawMention ?? "None"}")`;
 
+    // Diagnostic confidence statement: Explicitly non-verifying
+    const confidenceSummary = `Diagnostic Confidence: ${proposal.confidence}. Diagnostic score only: reflects extraction certainty from transcript phrasing and does not constitute verification of feasibility, operational capacity, or human approval.`;
+
     blocks.push({
       id: "bullet-owner",
       type: "bulleted_list_item",
@@ -338,6 +401,13 @@ export class NotionProposalSerializer {
       type: "bulleted_list_item",
       has_children: false,
       bulleted_list_item: { rich_text: toRichText(projectSummary) },
+    });
+
+    blocks.push({
+      id: "bullet-confidence",
+      type: "bulleted_list_item",
+      has_children: false,
+      bulleted_list_item: { rich_text: toRichText(confidenceSummary) },
     });
 
     // Block 5: Dependencies

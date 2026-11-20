@@ -113,4 +113,85 @@ describe("NotionProposalSerializer", () => {
     expect(calloutText).toContain("Owner mention 'Marketing' is ambiguous");
     expect(calloutText).toContain("Due date 'next week' is ambiguous");
   });
+
+  it("computes a deterministic managed-fields snapshot hash and serializes to Proposal Hash", () => {
+    const serialized = serializer.serialize({
+      proposal: sampleTaskProposalForWriteBack,
+      meetingId: "meet-sync-101",
+      proposalVersion: 1,
+      mapping,
+    });
+
+    expect(serialized.managedFieldsHash).toBeDefined();
+    expect(serialized.managedFieldsHash).toHaveLength(16);
+    expect(serialized.snapshot.title).toBe(sampleTaskProposalForWriteBack.title);
+    expect(serialized.properties["Proposal Hash"]).toEqual({
+      rich_text: [{ type: "text", plain_text: serialized.managedFieldsHash, text: { content: serialized.managedFieldsHash } }],
+    });
+
+    const callout = serialized.children.find((b) => b.type === "callout");
+    expect(callout?.callout?.rich_text[0].plain_text).toContain(`Snapshot Hash: ${serialized.managedFieldsHash}`);
+  });
+
+  it("rejects unapproved select options rather than silently creating new tags in Notion", () => {
+    // Schema where Project is a select property with strict predefined options
+    const selectProjectSchema = {
+      "Task Name": { id: "p1", name: "Task Name", type: "title" },
+      Project: {
+        id: "p2",
+        name: "Project",
+        type: "select",
+        select: {
+          options: [
+            { id: "opt-1", name: "Alpha Project" },
+            { id: "opt-2", name: "Beta Project" },
+          ],
+        },
+      },
+    };
+
+    const selectMapping = inspector.inspectAndResolveMapping(
+      "ds-sel-1",
+      "db-sel-1",
+      selectProjectSchema as any
+    );
+
+    // Proposal has project mention "proj-infra" which is NOT in ["Alpha Project", "Beta Project"]
+    const serialized = serializer.serialize({
+      proposal: sampleTaskProposalForWriteBack,
+      meetingId: "meet-sync-101",
+      mapping: selectMapping,
+    });
+
+    // Expect select property to be null instead of creating "proj-infra"
+    expect(serialized.properties["Project"]).toEqual({ select: null });
+  });
+
+  it("verifies confidence score is strictly diagnostic and never bypasses human review", () => {
+    // Proposal with high confidence
+    const highConfidenceProposal = {
+      ...sampleTaskProposalForWriteBack,
+      confidence: "HIGH" as const,
+    };
+
+    const serialized = serializer.serialize({
+      proposal: highConfidenceProposal,
+      meetingId: "meet-sync-101",
+      mapping,
+    });
+
+    // Review status must remain "Ready for Approval", NEVER "Approved" or "Active"
+    expect(serialized.properties["Review Status"]).toEqual({
+      status: { name: "Ready for Approval" },
+    });
+
+    // Content blocks must include explicit diagnostic disclaimer
+    const bullets = serialized.children.filter((b) => b.type === "bulleted_list_item");
+    const confidenceBullet = bullets.find((b) =>
+      b.bulleted_list_item?.rich_text[0].plain_text.includes("Diagnostic Confidence")
+    );
+    expect(confidenceBullet).toBeDefined();
+    expect(confidenceBullet?.bulleted_list_item?.rich_text[0].plain_text).toContain("HIGH");
+    expect(confidenceBullet?.bulleted_list_item?.rich_text[0].plain_text).toContain("Diagnostic score only");
+  });
 });

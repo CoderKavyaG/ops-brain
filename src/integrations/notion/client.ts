@@ -145,6 +145,21 @@ export class NotionApiClient {
   }
 
   /**
+   * Appends block children to a parent block or page (PATCH /v1/blocks/{id}/children).
+   */
+  async appendBlockChildren(
+    blockId: string,
+    children: NotionBlockObject[]
+  ): Promise<NotionBlockChildrenResponse> {
+    const cleanId = blockId.replace(/-/g, "");
+    const url = `${this.baseUrl}/blocks/${cleanId}/children`;
+    return this.request<NotionBlockChildrenResponse>(url, {
+      method: "PATCH",
+      body: JSON.stringify({ children }),
+    });
+  }
+
+  /**
    * Fetches one page of block children.
    */
   async getBlockChildren(

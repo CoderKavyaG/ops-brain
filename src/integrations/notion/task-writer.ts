@@ -1,7 +1,10 @@
 import type { TaskProposal } from "../../contracts/task-proposal.js";
-import { NotionApiClient, NotionApiError } from "./client.js";
+import { NotionApiClient } from "./client.js";
 import { TasksSchemaInspector } from "./schema-mapper.js";
-import { NotionProposalSerializer } from "./proposal-serializer.js";
+import {
+  NotionProposalSerializer,
+  type ManagedFieldsSnapshot,
+} from "./proposal-serializer.js";
 import type {
   TasksPropertyMappingConfig,
   ResolvedTasksSchemaMapping,
@@ -28,6 +31,68 @@ export interface WriteBatchOptions {
   proposalVersion?: number;
 }
 
+interface LocalProposalEntry {
+  pageId: string;
+  version: number;
+  isHumanEdited?: boolean;
+  humanEditReason?: string;
+  managedHash?: string;
+  snapshot?: ManagedFieldsSnapshot;
+}
+
+function extractTitleFromProperty(prop: any): string | null {
+  if (prop?.type === "title" && Array.isArray(prop.title)) {
+    return prop.title.map((t: any) => t.plain_text).join("").trim();
+  }
+  return null;
+}
+
+function extractDateFromProperty(prop: any): string | null {
+  if (prop?.type === "date" && prop.date?.start) {
+    return prop.date.start;
+  }
+  return null;
+}
+
+function extractRichTextFromProperty(prop: any): string | null {
+  if (prop?.type === "rich_text" && Array.isArray(prop.rich_text)) {
+    return prop.rich_text.map((t: any) => t.plain_text).join("").trim();
+  }
+  return null;
+}
+
+function isStatusBeyondDraft(properties: Record<string, any>): boolean {
+  for (const [key, prop] of Object.entries(properties)) {
+    if (key.toLowerCase().includes("status") || key.toLowerCase().includes("state")) {
+      if (prop?.type === "status" && prop.status?.name) {
+        const name = String(prop.status.name).toLowerCase();
+        if (
+          name.includes("approved") ||
+          name.includes("done") ||
+          name.includes("in progress") ||
+          name.includes("active") ||
+          name.includes("rejected") ||
+          name.includes("complete")
+        ) {
+          return true;
+        }
+      } else if (prop?.type === "select" && prop.select?.name) {
+        const name = String(prop.select.name).toLowerCase();
+        if (
+          name.includes("approved") ||
+          name.includes("done") ||
+          name.includes("in progress") ||
+          name.includes("active") ||
+          name.includes("rejected")
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 /**
  * Writes Task Proposals directly into the team's existing Notion Tasks database.
  * Enforces single-page lifecycle (a proposal becomes the task), deterministic
@@ -41,11 +106,8 @@ export class NotionTaskWriter {
   private readonly resolveNotionUserId?: (memberId: string) => string | undefined;
   private readonly resolveNotionProjectId?: (projectId: string) => string | undefined;
 
-  // In-memory registry of created proposal external IDs for mock/local idempotency testing
-  private readonly localProposalRegistry = new Map<
-    string,
-    { pageId: string; version: number; isHumanEdited?: boolean }
-  >();
+  // In-memory registry of created proposal external IDs for local idempotency & conflict tracking
+  private readonly localProposalRegistry = new Map<string, LocalProposalEntry>();
 
   constructor(options: TaskWriterOptions) {
     this.client = options.client;
@@ -78,27 +140,46 @@ export class NotionTaskWriter {
     }> = [];
 
     // Phase 1: Retrieve Database and resolve Data Source (API 2026-03-11)
-    let dataSourceId = cleanDbId;
+    let dataSourceId = "";
     let schemaProperties: Record<string, NotionPropertySchema> = {};
 
     try {
       const dbResponse = await this.client.getDatabase(cleanDbId);
-      if (dbResponse.data_sources && dbResponse.data_sources.length > 0) {
-        dataSourceId = dbResponse.data_sources[0].id;
-        batchDiagnostics.push({
-          level: "INFO",
-          message: `Discovered primary data source "${dataSourceId}" from database "${cleanDbId}"`,
-        });
+      if (!dbResponse.data_sources || dbResponse.data_sources.length === 0) {
+        const message = `Database container (${cleanDbId}) does not expose any data sources under Notion API 2026-03-11. Target Tasks database must have an associated data source to create pages.`;
+        batchDiagnostics.push({ level: "ERROR", message });
 
-        // Fetch properties from data source
-        try {
-          const dsResponse = await this.client.getDataSource(dataSourceId);
-          schemaProperties = dsResponse.properties ?? {};
-        } catch (dsErr) {
-          // Fall back to database properties if data source endpoint is unexposed
-          schemaProperties = dbResponse.properties ?? {};
-        }
-      } else {
+        return {
+          meetingId,
+          dataSourceId: cleanDbId,
+          databaseId: cleanDbId,
+          totalProposals: proposals.length,
+          created: 0,
+          updated: 0,
+          skippedDuplicate: 0,
+          conflicts: 0,
+          failed: proposals.length,
+          proposals: proposals.map((p) => ({
+            proposalId: p.id,
+            status: "FAILED",
+            error: message,
+            diagnostics: [{ level: "ERROR", message }],
+          })),
+          diagnostics: batchDiagnostics,
+        };
+      }
+
+      dataSourceId = dbResponse.data_sources[0].id;
+      batchDiagnostics.push({
+        level: "INFO",
+        message: `Discovered primary data source "${dataSourceId}" from database "${cleanDbId}"`,
+      });
+
+      // Fetch properties from data source
+      try {
+        const dsResponse = await this.client.getDataSource(dataSourceId);
+        schemaProperties = dsResponse.properties ?? {};
+      } catch (dsErr) {
         schemaProperties = dbResponse.properties ?? {};
       }
     } catch (err: unknown) {
@@ -244,68 +325,130 @@ export class NotionTaskWriter {
     }> = [];
 
     // Idempotency check: Look for existing proposal page in Notion or local registry
-    let existingPage: { pageId: string; version: number; isHumanEdited?: boolean } | null =
-      null;
+    let existingPage: LocalProposalEntry | null = null;
+    let actualPageProperties: Record<string, any> | null = null;
 
-    // 1. Check local registry
     const registered = this.localProposalRegistry.get(externalId);
+
     if (registered) {
-      existingPage = registered;
-    } else {
-      // 2. Query data source in Notion
+      existingPage = { ...registered };
       try {
-        const queryResult = await this.client.queryDataSource(dataSourceId, {
-          page_size: 10,
-        });
+        const pageResp = await this.client.getPage(registered.pageId);
+        actualPageProperties = pageResp.properties;
+      } catch {
+        // If getPage fails, continue with registered data
+      }
+    } else {
+      // Query data source in Notion with pagination handling
+      try {
+        let hasMore = true;
+        let startCursor: string | undefined = undefined;
+        const matchingPages: NotionPageResponse[] = [];
 
-        // Scan for matching proposal external ID in page properties
-        for (const p of queryResult.results) {
-          const propIdProp = p.properties["Proposal ID"] ?? p.properties["External ID"];
-          if (
-            propIdProp &&
-            propIdProp.type === "rich_text" &&
-            Array.isArray(propIdProp.rich_text)
-          ) {
-            const text = propIdProp.rich_text.map((t) => t.plain_text).join("").trim();
-            if (text === externalId) {
-              // Found existing page in Notion
-              const statusProp = p.properties["Status"] ?? p.properties["Review Status"];
-              let isHumanEdited = false;
-              if (
-                statusProp &&
-                statusProp.type === "status" &&
-                "status" in statusProp &&
-                statusProp.status &&
-                typeof statusProp.status === "object" &&
-                "name" in statusProp.status &&
-                typeof (statusProp.status as { name: string }).name === "string"
-              ) {
-                const sName = (statusProp.status as { name: string }).name.toLowerCase();
-                if (
-                  sName.includes("approved") ||
-                  sName.includes("done") ||
-                  sName.includes("in progress") ||
-                  sName.includes("active")
-                ) {
-                  isHumanEdited = true;
-                }
+        while (hasMore && matchingPages.length === 0) {
+          const queryResult = await this.client.queryDataSource(dataSourceId, {
+            page_size: 100,
+            start_cursor: startCursor,
+          });
+
+          for (const p of queryResult.results) {
+            const propIdProp =
+              p.properties["Proposal ID"] ??
+              p.properties["External ID"] ??
+              (mapping.mappedFields.proposalId
+                ? p.properties[mapping.mappedFields.proposalId.propertyName]
+                : undefined);
+
+            if (
+              propIdProp &&
+              propIdProp.type === "rich_text" &&
+              Array.isArray(propIdProp.rich_text)
+            ) {
+              const text = propIdProp.rich_text
+                .map((t) => t.plain_text)
+                .join("")
+                .trim();
+              if (text === externalId) {
+                matchingPages.push(p);
               }
-
-              const verProp =
-                p.properties["Proposal Version"] ?? p.properties["Version"];
-              let ver = 1;
-              if (verProp && verProp.type === "number" && typeof verProp.number === "number") {
-                ver = verProp.number;
-              }
-
-              existingPage = { pageId: p.id, version: ver, isHumanEdited };
-              this.localProposalRegistry.set(externalId, existingPage);
-              break;
             }
           }
+
+          hasMore = queryResult.has_more;
+          startCursor = queryResult.next_cursor ?? undefined;
+          if (!queryResult.next_cursor) break;
+        }
+
+        if (matchingPages.length > 1) {
+          diagnostics.push({
+            level: "WARNING",
+            message: `Detected ${matchingPages.length} duplicate pages in Notion with Proposal ID "${externalId}". Selecting primary page ${matchingPages[0].id}.`,
+          });
+        }
+
+        if (matchingPages.length > 0) {
+          const matchedPage = matchingPages[0];
+          actualPageProperties = matchedPage.properties;
+
+          const verProp =
+            matchedPage.properties["Proposal Version"] ??
+            matchedPage.properties["Version"] ??
+            (mapping.mappedFields.proposalVersion
+              ? matchedPage.properties[mapping.mappedFields.proposalVersion.propertyName]
+              : undefined);
+
+          let ver = 1;
+          if (verProp && verProp.type === "number" && typeof verProp.number === "number") {
+            ver = verProp.number;
+          }
+
+          existingPage = {
+            pageId: matchedPage.id,
+            version: ver,
+          };
+          this.localProposalRegistry.set(externalId, existingPage);
         }
       } catch (queryErr) {
         // Query failure does not block creation attempt
+      }
+    }
+
+    // Inspect actualPageProperties if available to detect human edits
+    if (existingPage && actualPageProperties) {
+      // Check 1: Status progressed beyond draft
+      if (isStatusBeyondDraft(actualPageProperties)) {
+        existingPage.isHumanEdited = true;
+        existingPage.humanEditReason = "Task status progressed beyond draft";
+      }
+
+      // Check 2: Draft fields modified while in draft
+      if (!existingPage.isHumanEdited) {
+        const titlePropName = mapping.mappedFields.title?.propertyName ?? "Task Name";
+        const dueDatePropName = mapping.mappedFields.dueDate?.propertyName ?? "Due Date";
+        const hashPropName = mapping.mappedFields.proposalHash?.propertyName ?? "Proposal Hash";
+
+        const currentTitle = extractTitleFromProperty(actualPageProperties[titlePropName]);
+        const currentDate = extractDateFromProperty(actualPageProperties[dueDatePropName]);
+        const currentHash = extractRichTextFromProperty(actualPageProperties[hashPropName]);
+
+        const prevSnapshot = existingPage.snapshot ?? registered?.snapshot;
+        const prevHash = existingPage.managedHash ?? registered?.managedHash;
+
+        if (prevSnapshot) {
+          const prevTitle = prevSnapshot.title.trim().toLowerCase();
+          const prevDueDate = prevSnapshot.dueDate;
+          const curTitleClean = (currentTitle ?? "").trim().toLowerCase();
+          if (curTitleClean && prevTitle !== curTitleClean) {
+            existingPage.isHumanEdited = true;
+            existingPage.humanEditReason = `Human modified draft fields in Notion (title: "${prevSnapshot.title}" -> "${currentTitle}")`;
+          } else if (currentDate && prevDueDate !== currentDate) {
+            existingPage.isHumanEdited = true;
+            existingPage.humanEditReason = `Human modified draft fields in Notion (due date: "${prevSnapshot.dueDate}" -> "${currentDate}")`;
+          }
+        } else if (prevHash && currentHash && currentHash !== prevHash) {
+          existingPage.isHumanEdited = true;
+          existingPage.humanEditReason = `Managed fields hash mismatch on draft proposal (page: ${currentHash}, expected: ${prevHash})`;
+        }
       }
     }
 
@@ -313,9 +456,10 @@ export class NotionTaskWriter {
     if (existingPage) {
       const pageUrl = `https://www.notion.so/${existingPage.pageId.replace(/-/g, "")}`;
 
-      // Conflict Check: Never overwrite human edits silently
+      // Conflict Check: Never overwrite human edits silently (even if in draft)
       if (existingPage.isHumanEdited) {
-        const msg = `Proposal ${proposal.id} already exists (page: ${existingPage.pageId}) and has progressed beyond draft status. Human edits were preserved.`;
+        const reason = existingPage.humanEditReason ?? "Human modified draft fields or status";
+        const msg = `Proposal ${proposal.id} already exists (page: ${existingPage.pageId}) and was edited by a human (${reason}). Human edits were preserved; update was skipped to prevent clobbering.`;
         diagnostics.push({ level: "WARNING", message: msg });
         return {
           proposalId: proposal.id,
@@ -348,6 +492,8 @@ export class NotionTaskWriter {
         this.localProposalRegistry.set(externalId, {
           pageId: existingPage.pageId,
           version: proposalVersion,
+          managedHash: serialized.managedFieldsHash,
+          snapshot: serialized.snapshot,
         });
 
         const msg = `Updated existing proposal ${proposal.id} from v${existingPage.version} to v${proposalVersion}`;
@@ -391,6 +537,8 @@ export class NotionTaskWriter {
       this.localProposalRegistry.set(externalId, {
         pageId: newPage.id,
         version: proposalVersion,
+        managedHash: serialized.managedFieldsHash,
+        snapshot: serialized.snapshot,
       });
 
       diagnostics.push({
@@ -427,12 +575,18 @@ export class NotionTaskWriter {
     externalId: string,
     pageId: string,
     version: number,
-    isHumanEdited = false
+    isHumanEdited = false,
+    managedHash?: string,
+    snapshot?: ManagedFieldsSnapshot,
+    humanEditReason?: string
   ): void {
     this.localProposalRegistry.set(externalId, {
       pageId,
       version,
       isHumanEdited,
+      humanEditReason,
+      managedHash,
+      snapshot,
     });
   }
 }

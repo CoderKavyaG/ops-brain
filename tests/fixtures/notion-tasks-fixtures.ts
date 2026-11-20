@@ -74,6 +74,11 @@ export const sampleTasksDataSourceProperties: Record<string, NotionPropertySchem
     type: "number",
     number: { format: "number" },
   },
+  "Proposal Hash": {
+    id: "prop-txt-phash",
+    name: "Proposal Hash",
+    type: "rich_text",
+  },
   "Ambiguity Flags": {
     id: "prop-ms-flags",
     name: "Ambiguity Flags",

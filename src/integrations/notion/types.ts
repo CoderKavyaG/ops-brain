@@ -262,6 +262,7 @@ export interface TasksPropertyMappingConfig {
   sourceMeetingField?: string;     // Candidate: "Source Meeting", "Meeting"
   proposalIdField?: string;        // Candidate: "Proposal ID", "Proposal Id"
   proposalVersionField?: string;   // Candidate: "Proposal Version", "Version"
+  proposalHashField?: string;      // Candidate: "Proposal Hash", "Managed Hash"
   ambiguityFlagsField?: string;    // Candidate: "Ambiguity Flags", "Flags"
 }
 
@@ -275,6 +276,7 @@ export type ProposalFieldKey =
   | "sourceMeeting"
   | "proposalId"
   | "proposalVersion"
+  | "proposalHash"
   | "ambiguityFlags";
 
 /**
