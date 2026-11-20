@@ -14,8 +14,8 @@ const DEFAULT_CANDIDATE_NAMES: Record<ProposalFieldKey, string[]> = {
   assignee: ["Assignee", "Owner", "Assigned To", "Person", "assignee", "owner"],
   dueDate: ["Due Date", "Due", "Deadline", "Target Date", "due_date"],
   project: ["Project", "Projects", "Initiative", "project"],
-  executionStatus: ["Execution Status", "Status", "State", "task_status"],
-  reviewStatus: ["Review Status", "Ops Brain Status", "Approval Status", "Review", "Status"],
+  executionStatus: ["Execution Status", "task_status"],
+  reviewStatus: ["Review Status", "Ops Brain Status", "Approval Status", "Review"],
   sourceMeeting: ["Source Meeting", "Meeting", "Meeting Notes", "source_meeting"],
   proposalId: ["Proposal ID", "Proposal Id", "External ID", "proposal_id"],
   proposalVersion: ["Proposal Version", "Version", "proposal_version"],
@@ -93,46 +93,63 @@ export class TasksSchemaInspector {
     // Track claimed property names to prevent mapping one property to multiple logical fields
     const claimedProperties = new Map<string, ProposalFieldKey>();
 
-    // 1. Mandatory Title Property Check
+    // 1. Mandatory Title Property Check (Fails closed on ambiguity)
+    const isExplicitTitle = Boolean(userConfig.titleField && userConfig.titleField.trim());
     const titleCandidates = this.getCandidates("title", userConfig.titleField);
-    const resolvedTitle = this.findMatchingProperty(
-      schemaProperties,
-      titleCandidates,
-      ["title"]
-    );
 
-    if (resolvedTitle) {
-      mappedFields.title = {
-        propertyName: resolvedTitle.name,
-        propertyType: resolvedTitle.type,
-      };
-      claimedProperties.set(resolvedTitle.name.toLowerCase(), "title");
-      diagnostics.push({
-        level: "INFO",
-        message: `Mapped Task Title to property "${resolvedTitle.name}" (type: title)`,
-      });
-    } else {
-      // Find any property of type 'title' in the schema as fallback
-      const fallbackTitle = Object.values(schemaProperties).find(
+    if (!isExplicitTitle) {
+      const allTitleMatches = this.findAllPropertiesByName(schemaProperties, titleCandidates).filter(
         (p) => p.type === "title"
       );
-      if (fallbackTitle) {
-        mappedFields.title = {
-          propertyName: fallbackTitle.name,
-          propertyType: fallbackTitle.type,
-        };
-        claimedProperties.set(fallbackTitle.name.toLowerCase(), "title");
-        diagnostics.push({
-          level: "INFO",
-          message: `Auto-mapped Task Title to first available title property "${fallbackTitle.name}"`,
-        });
-      } else {
+      if (allTitleMatches.length > 1) {
         missingRequiredFields.push("title");
         diagnostics.push({
           level: "ERROR",
-          message:
-            "No valid property of type 'title' found in Tasks data source. Notion requires a title property to create pages.",
+          message: `Multiple candidate title properties found in schema: ${allTitleMatches.map((p) => `"${p.name}"`).join(", ")}. Ambiguous mappings must be explicitly configured in TasksPropertyMappingConfig (titleField). Field left unmapped.`,
         });
+      }
+    }
+
+    if (!missingRequiredFields.includes("title")) {
+      const resolvedTitle = this.findMatchingProperty(
+        schemaProperties,
+        titleCandidates,
+        ["title"]
+      );
+
+      if (resolvedTitle) {
+        mappedFields.title = {
+          propertyName: resolvedTitle.name,
+          propertyType: resolvedTitle.type,
+        };
+        claimedProperties.set(resolvedTitle.name.toLowerCase(), "title");
+        diagnostics.push({
+          level: "INFO",
+          message: `Mapped Task Title to property "${resolvedTitle.name}" (type: title)`,
+        });
+      } else {
+        const titleProps = Object.values(schemaProperties).filter((p) => p.type === "title");
+        if (titleProps.length === 1 && !isExplicitTitle) {
+          const fallbackTitle = titleProps[0];
+          mappedFields.title = {
+            propertyName: fallbackTitle.name,
+            propertyType: fallbackTitle.type,
+          };
+          claimedProperties.set(fallbackTitle.name.toLowerCase(), "title");
+          diagnostics.push({
+            level: "INFO",
+            message: `Auto-mapped Task Title to first available title property "${fallbackTitle.name}"`,
+          });
+        } else {
+          missingRequiredFields.push("title");
+          diagnostics.push({
+            level: "ERROR",
+            message:
+              titleProps.length > 1
+                ? `Multiple properties of type 'title' found (${titleProps.map((p) => `"${p.name}"`).join(", ")}). Explicit configuration required.`
+                : "No valid property of type 'title' found in Tasks data source. Notion requires a title property to create pages.",
+          });
+        }
       }
     }
 
@@ -145,7 +162,8 @@ export class TasksSchemaInspector {
       mappedFields,
       unsupportedFields,
       diagnostics,
-      claimedProperties
+      claimedProperties,
+      userConfig
     );
 
     // 3. Due Date Property Check (must be 'date')
@@ -157,7 +175,8 @@ export class TasksSchemaInspector {
       mappedFields,
       unsupportedFields,
       diagnostics,
-      claimedProperties
+      claimedProperties,
+      userConfig
     );
 
     // 4. Project Property Check (supports 'relation', 'select', 'rich_text')
@@ -169,7 +188,8 @@ export class TasksSchemaInspector {
       mappedFields,
       unsupportedFields,
       diagnostics,
-      claimedProperties
+      claimedProperties,
+      userConfig
     );
 
     // 5. Execution Status Property Check (supports 'status', 'select')
@@ -181,7 +201,8 @@ export class TasksSchemaInspector {
       mappedFields,
       unsupportedFields,
       diagnostics,
-      claimedProperties
+      claimedProperties,
+      userConfig
     );
 
     // 6. Review Status Property Check (supports 'status', 'select', 'multi_select')
@@ -193,8 +214,32 @@ export class TasksSchemaInspector {
       mappedFields,
       unsupportedFields,
       diagnostics,
-      claimedProperties
+      claimedProperties,
+      userConfig
     );
+
+    // Review Status is mandatory for Tasks write-back: cannot create tasks without established review state
+    if (!mappedFields.reviewStatus) {
+      missingRequiredFields.push("reviewStatus");
+      diagnostics.push({
+        level: "ERROR",
+        message: "A verified 'reviewStatus' property is required for Tasks write-back. Proposals cannot be created without an established review state.",
+      });
+    } else {
+      const opts = mappedFields.reviewStatus.options;
+      if (opts && opts.length > 0) {
+        const hasDraftOrReady = opts.some(
+          (o) => o.toLowerCase().includes("ready for approval") || o.toLowerCase().includes("draft")
+        );
+        if (!hasDraftOrReady) {
+          missingRequiredFields.push("reviewStatus");
+          diagnostics.push({
+            level: "ERROR",
+            message: `Review status property "${mappedFields.reviewStatus.propertyName}" lacks an option for draft/ready proposals (expected an option containing 'Ready for Approval' or 'Draft', found: ${opts.join(", ")}).`,
+          });
+        }
+      }
+    }
 
     // 7. Source Meeting Property Check (supports 'relation', 'url', 'rich_text')
     this.inspectField(
@@ -205,7 +250,8 @@ export class TasksSchemaInspector {
       mappedFields,
       unsupportedFields,
       diagnostics,
-      claimedProperties
+      claimedProperties,
+      userConfig
     );
 
     // 8. Proposal ID Property Check (supports 'rich_text', 'title')
@@ -217,7 +263,8 @@ export class TasksSchemaInspector {
       mappedFields,
       unsupportedFields,
       diagnostics,
-      claimedProperties
+      claimedProperties,
+      userConfig
     );
 
     // 9. Proposal Version Property Check (supports 'number', 'rich_text')
@@ -229,7 +276,8 @@ export class TasksSchemaInspector {
       mappedFields,
       unsupportedFields,
       diagnostics,
-      claimedProperties
+      claimedProperties,
+      userConfig
     );
 
     // 10. Proposal Hash Property Check (supports 'rich_text')
@@ -241,8 +289,17 @@ export class TasksSchemaInspector {
       mappedFields,
       unsupportedFields,
       diagnostics,
-      claimedProperties
+      claimedProperties,
+      userConfig
     );
+
+    if (userConfig.requireProposalHash && !mappedFields.proposalHash) {
+      missingRequiredFields.push("proposalHash");
+      diagnostics.push({
+        level: "ERROR",
+        message: "Configuration specifies requireProposalHash, but no valid 'Proposal Hash' rich_text property was found in schema.",
+      });
+    }
 
     // 11. Ambiguity Flags Property Check (supports 'multi_select', 'rich_text')
     this.inspectField(
@@ -253,10 +310,13 @@ export class TasksSchemaInspector {
       mappedFields,
       unsupportedFields,
       diagnostics,
-      claimedProperties
+      claimedProperties,
+      userConfig
     );
 
-    const isValid = missingRequiredFields.length === 0;
+    // Fail closed: mapping is invalid if any required fields are missing OR any ERROR diagnostics were generated
+    const hasErrors = diagnostics.some((d) => d.level === "ERROR");
+    const isValid = missingRequiredFields.length === 0 && !hasErrors;
 
     return {
       isValid,
@@ -277,7 +337,8 @@ export class TasksSchemaInspector {
     mappedFields: ResolvedTasksSchemaMapping["mappedFields"],
     unsupportedFields: ResolvedTasksSchemaMapping["unsupportedFields"],
     diagnostics: ResolvedTasksSchemaMapping["diagnostics"],
-    claimedProperties: Map<string, ProposalFieldKey>
+    claimedProperties: Map<string, ProposalFieldKey>,
+    userConfig: TasksPropertyMappingConfig
   ): void {
     const isExplicitlyConfigured = Boolean(userConfiguredName && userConfiguredName.trim());
     const candidates = this.getCandidates(fieldKey, userConfiguredName);
@@ -288,15 +349,45 @@ export class TasksSchemaInspector {
       if (allMatches.length > 1) {
         diagnostics.push({
           level: "WARNING",
-          message: `Multiple candidate properties found in schema for '${fieldKey}': ${allMatches.map((p) => `"${p.name}"`).join(", ")}. Selecting "${allMatches[0].name}". Use TasksPropertyMappingConfig to configure explicitly.`,
+          message: `Multiple candidate properties found in schema for '${fieldKey}': ${allMatches.map((p) => `"${p.name}"`).join(", ")}. Ambiguous mappings must be explicitly configured in TasksPropertyMappingConfig. Field left unmapped.`,
         });
+        return; // Fail closed: leave field unmapped rather than arbitrarily choosing the first
       }
     }
 
-    const prop = this.findPropertyByName(schemaProperties, candidates);
+    let prop = this.findPropertyByName(schemaProperties, candidates);
+
+    // Fallback disambiguation for generic "Status" / "State" property
+    if (!prop && !isExplicitlyConfigured) {
+      if (fieldKey === "reviewStatus") {
+        const genericStatus = this.findPropertyByName(schemaProperties, ["Status", "State"]);
+        if (genericStatus) {
+          const options = extractOptions(genericStatus);
+          const isRev = isLikelyReviewStatus(options);
+          const isExec = isLikelyExecutionStatus(options);
+          if (isRev && !isExec) {
+            prop = genericStatus;
+          }
+        }
+      } else if (fieldKey === "executionStatus") {
+        const genericStatus = this.findPropertyByName(schemaProperties, ["Status", "State"]);
+        if (genericStatus) {
+          const options = extractOptions(genericStatus);
+          const isRev = isLikelyReviewStatus(options);
+          const isExec = isLikelyExecutionStatus(options);
+          if (isExec && !isRev) {
+            prop = genericStatus;
+          } else if (!isExec && !isRev && options.length > 0) {
+            diagnostics.push({
+              level: "WARNING",
+              message: `Generic property "${genericStatus.name}" has ambiguous options (${options.join(", ")}). Cannot safely distinguish execution vs review status without explicit configuration.`,
+            });
+          }
+        }
+      }
+    }
 
     if (!prop) {
-      // Optional property not present in schema
       diagnostics.push({
         level: "INFO",
         message: `Property for field '${fieldKey}' not found in schema. Content will be preserved in page body callout.`,
@@ -315,56 +406,20 @@ export class TasksSchemaInspector {
       return;
     }
 
-    // Disambiguate generic "Status" property when auto-discovering
-    if (!isExplicitlyConfigured && (prop.name.toLowerCase() === "status" || prop.name.toLowerCase() === "state")) {
-      const options = extractOptions(prop);
-      const isExec = isLikelyExecutionStatus(options);
-      const isRev = isLikelyReviewStatus(options);
-
-      if (fieldKey === "executionStatus") {
-        if (isRev && !isExec) {
-          // Property is clearly review status, do not claim for execution status
-          diagnostics.push({
-            level: "INFO",
-            message: `Skipping auto-mapping of "${prop.name}" to 'executionStatus' because its options reflect review status (${options.join(", ")}).`,
-          });
-          return;
-        }
-      } else if (fieldKey === "reviewStatus") {
-        if (isExec && !isRev) {
-          // Property is clearly execution status, do not claim for review status
-          diagnostics.push({
-            level: "INFO",
-            message: `Skipping auto-mapping of "${prop.name}" to 'reviewStatus' because its options reflect execution status (${options.join(", ")}).`,
-          });
-          return;
-        }
-      }
-
-      if (!isExec && !isRev && options.length > 0) {
-        diagnostics.push({
-          level: "WARNING",
-          message: `Generic property "${prop.name}" has ambiguous options (${options.join(", ")}). Cannot safely distinguish execution vs review status without explicit configuration.`,
-        });
-        return;
-      }
-    }
-
     if (supportedTypes.includes(prop.type)) {
       const options = extractOptions(prop);
 
-      mappedFields[fieldKey] = {
-        propertyName: prop.name,
-        propertyType: prop.type,
-        options: options.length > 0 ? options : undefined,
-      };
-
-      claimedProperties.set(propKey, fieldKey);
-
-      // Log specific semantic insights for relation vs select
+      // Specific validation for project relations
       if (fieldKey === "project") {
         if (prop.type === "relation") {
           const target = prop.relation?.data_source_id ?? prop.relation?.database_id;
+          if (userConfig.expectedProjectDataSourceId && target && target !== userConfig.expectedProjectDataSourceId) {
+            diagnostics.push({
+              level: "ERROR",
+              message: `Relation property "${prop.name}" points to target "${target}", which does not match expected project data source "${userConfig.expectedProjectDataSourceId}".`,
+            });
+            return;
+          }
           if (target) {
             diagnostics.push({
               level: "INFO",
@@ -377,12 +432,29 @@ export class TasksSchemaInspector {
             });
           }
         } else if (prop.type === "select") {
+          if (userConfig.expectedProjectDataSourceId) {
+            diagnostics.push({
+              level: "ERROR",
+              message: `Field 'project' was expected to be a relation to "${userConfig.expectedProjectDataSourceId}", but property "${prop.name}" is a select property.`,
+            });
+            return;
+          }
           diagnostics.push({
             level: "INFO",
             message: `Mapped field 'project' to select property "${prop.name}". Predefined options: ${options.join(", ") || "none"}. Arbitrary option creation is disabled.`,
           });
         }
-      } else {
+      }
+
+      mappedFields[fieldKey] = {
+        propertyName: prop.name,
+        propertyType: prop.type,
+        options: options.length > 0 ? options : undefined,
+      };
+
+      claimedProperties.set(propKey, fieldKey);
+
+      if (fieldKey !== "project") {
         diagnostics.push({
           level: "INFO",
           message: `Mapped field '${fieldKey}' to property "${prop.name}" (type: ${prop.type})`,

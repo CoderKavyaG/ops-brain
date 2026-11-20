@@ -4,6 +4,7 @@ import { NotionTaskWriter } from "../../../src/integrations/notion/task-writer.j
 import {
   sampleTasksDatabaseResponse,
   sampleTasksDataSourceResponse,
+  sampleTasksDataSourceProperties,
   sampleIncompatibleDataSourceProperties,
   sampleTaskProposalForWriteBack,
   sampleAmbiguousTaskProposalForWriteBack,
@@ -427,6 +428,182 @@ describe("NotionTaskWriter", () => {
     expect(
       result.diagnostics.some((d) =>
         d.message.includes("does not expose any data sources under Notion API 2026-03-11")
+      )
+    ).toBe(true);
+  });
+
+  it("single-process concurrent calls for the same proposal external ID serialize cleanly without duplicate page creation", async () => {
+    let createPageCalls = 0;
+
+    const mockClient = new NotionApiClient({
+      apiKey: "secret_test_token_12345",
+      fetchFn: vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+        const urlStr = url.toString();
+        if (urlStr.includes("/query")) {
+          return new Response(JSON.stringify({ results: [], has_more: false, next_cursor: null }), { status: 200 });
+        }
+        if (urlStr.includes("/databases/")) {
+          return new Response(JSON.stringify(sampleTasksDatabaseResponse), { status: 200 });
+        }
+        if (urlStr.includes("/data_sources/")) {
+          return new Response(JSON.stringify(sampleTasksDataSourceResponse), { status: 200 });
+        }
+        if (urlStr.endsWith("/pages") && init?.method === "POST") {
+          createPageCalls++;
+          // Simulate network latency of 20ms
+          await new Promise((r) => setTimeout(r, 20));
+          return new Response(
+            JSON.stringify({
+              id: "page-concurrent-1",
+              created_time: "2026-11-20T10:00:00.000Z",
+              last_edited_time: "2026-11-20T10:00:00.000Z",
+              parent: { type: "data_source_id", data_source_id: "ds-tasks-789" },
+              archived: false,
+              properties: {},
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response("Not found", { status: 404 });
+      }) as any,
+    });
+
+    const writer = new NotionTaskWriter({ client: mockClient });
+
+    // Fire two identical write batches concurrently in the same process
+    const [result1, result2] = await Promise.all([
+      writer.writeProposalBatch({
+        proposals: [sampleTaskProposalForWriteBack],
+        meetingId: "meet-concurrent-101",
+        databaseId: "db-tasks-456",
+      }),
+      writer.writeProposalBatch({
+        proposals: [sampleTaskProposalForWriteBack],
+        meetingId: "meet-concurrent-101",
+        databaseId: "db-tasks-456",
+      }),
+    ]);
+
+    expect(createPageCalls).toBe(1);
+    expect(result1.created).toBe(1);
+    expect(result2.created).toBe(1);
+    expect(result1.proposals[0].pageId).toBe("page-concurrent-1");
+    expect(result2.proposals[0].pageId).toBe("page-concurrent-1");
+  });
+
+  it("fails closed when duplicate pages exist in Notion for the same Proposal ID", async () => {
+    const duplicatePage1 = {
+      id: "page-dup-1",
+      properties: {
+        "Proposal ID": { type: "rich_text", rich_text: [{ plain_text: "meet-dup-101:PROP-1" }] },
+      },
+    };
+    const duplicatePage2 = {
+      id: "page-dup-2",
+      properties: {
+        "Proposal ID": { type: "rich_text", rich_text: [{ plain_text: "meet-dup-101:PROP-1" }] },
+      },
+    };
+
+    const mockClient = new NotionApiClient({
+      apiKey: "secret_test_token_12345",
+      fetchFn: vi.fn(async (url: string | URL | Request) => {
+        const urlStr = url.toString();
+        if (urlStr.includes("/query")) {
+          return new Response(
+            JSON.stringify({
+              results: [duplicatePage1, duplicatePage2],
+              has_more: false,
+              next_cursor: null,
+            }),
+            { status: 200 }
+          );
+        }
+        if (urlStr.includes("/databases/")) {
+          return new Response(JSON.stringify(sampleTasksDatabaseResponse), { status: 200 });
+        }
+        if (urlStr.includes("/data_sources/")) {
+          return new Response(JSON.stringify(sampleTasksDataSourceResponse), { status: 200 });
+        }
+        return new Response("Not found", { status: 404 });
+      }) as any,
+    });
+
+    const writer = new NotionTaskWriter({ client: mockClient });
+    const result = await writer.writeProposalBatch({
+      proposals: [sampleTaskProposalForWriteBack],
+      meetingId: "meet-dup-101",
+      databaseId: "db-tasks-456",
+    });
+
+    expect(result.failed).toBe(1);
+    expect(result.proposals[0].status).toBe("FAILED");
+    expect(
+      result.proposals[0].diagnostics.some((d) =>
+        d.message.includes("Duplicate pages detected in Notion for Proposal ID")
+      )
+    ).toBe(true);
+  });
+
+  it("fails closed across process restarts when Proposal Hash property is missing from schema", async () => {
+    // Existing page in Notion without Proposal Hash property
+    const pageWithoutHash: NotionPageResponse = {
+      id: "page-no-hash",
+      created_time: "2026-11-20T10:00:00.000Z",
+      last_edited_time: "2026-11-20T10:00:00.000Z",
+      parent: { type: "data_source_id", data_source_id: "ds-tasks-789" },
+      archived: false,
+      properties: {
+        "Task Name": { type: "title", title: [{ plain_text: "Some task" }] },
+        "Review Status": { type: "status", status: { id: "opt-1", name: "Ready for Approval" } },
+        "Proposal ID": { type: "rich_text", rich_text: [{ plain_text: "meet-nohash-101:PROP-1" }] },
+        "Proposal Version": { type: "number", number: 1 },
+      },
+    };
+
+    // Schema without Proposal Hash property
+    const schemaWithoutHash = { ...sampleTasksDataSourceProperties };
+    delete schemaWithoutHash["Proposal Hash"];
+
+    const mockClient = new NotionApiClient({
+      apiKey: "secret_test_token_12345",
+      fetchFn: vi.fn(async (url: string | URL | Request) => {
+        const urlStr = url.toString();
+        if (urlStr.includes("/query")) {
+          return new Response(
+            JSON.stringify({ results: [pageWithoutHash], has_more: false, next_cursor: null }),
+            { status: 200 }
+          );
+        }
+        if (urlStr.includes("/databases/")) {
+          return new Response(JSON.stringify(sampleTasksDatabaseResponse), { status: 200 });
+        }
+        if (urlStr.includes("/data_sources/")) {
+          return new Response(
+            JSON.stringify({ id: "ds-tasks-789", properties: schemaWithoutHash }),
+            { status: 200 }
+          );
+        }
+        return new Response("Not found", { status: 404 });
+      }) as any,
+    });
+
+    // Simulating fresh process restart (local registry is empty)
+    const writer = new NotionTaskWriter({ client: mockClient });
+    const result = await writer.writeProposalBatch({
+      proposals: [sampleTaskProposalForWriteBack],
+      meetingId: "meet-nohash-101",
+      databaseId: "db-tasks-456",
+      proposalVersion: 2,
+    });
+
+    // Halts update to protect human edits
+    expect(result.conflicts).toBe(1);
+    expect(result.updated).toBe(0);
+    expect(result.proposals[0].status).toBe("CONFLICT_PRESERVED_HUMAN_EDIT");
+    expect(
+      result.proposals[0].diagnostics.some((d) =>
+        d.message.includes("Data source lacks 'Proposal Hash' property")
       )
     ).toBe(true);
   });

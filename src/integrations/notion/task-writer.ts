@@ -109,6 +109,9 @@ export class NotionTaskWriter {
   // In-memory registry of created proposal external IDs for local idempotency & conflict tracking
   private readonly localProposalRegistry = new Map<string, LocalProposalEntry>();
 
+  // Single-process concurrency lock map to serialize parallel calls for identical proposal IDs
+  private readonly inFlightWrites = new Map<string, Promise<ProposalWriteResult>>();
+
   constructor(options: TaskWriterOptions) {
     this.client = options.client;
     this.inspector = options.inspector ?? new TasksSchemaInspector();
@@ -308,6 +311,43 @@ export class NotionTaskWriter {
     proposalVersion: number,
     mapping: ResolvedTasksSchemaMapping
   ): Promise<ProposalWriteResult> {
+    const externalId = `${meetingId}:${proposal.id}`;
+
+    // Single-process concurrency lock: serialize concurrent calls for identical proposal ID
+    const inFlight = this.inFlightWrites.get(externalId);
+    if (inFlight) {
+      return inFlight;
+    }
+
+    const writePromise = this.executeWriteSingleProposal(
+      proposal,
+      meetingId,
+      dataSourceId,
+      databaseId,
+      sourceMeetingUrl,
+      proposalVersion,
+      mapping,
+      externalId
+    );
+
+    this.inFlightWrites.set(externalId, writePromise);
+    try {
+      return await writePromise;
+    } finally {
+      this.inFlightWrites.delete(externalId);
+    }
+  }
+
+  private async executeWriteSingleProposal(
+    proposal: TaskProposal,
+    meetingId: string,
+    dataSourceId: string,
+    databaseId: string,
+    sourceMeetingUrl: string | undefined,
+    proposalVersion: number,
+    mapping: ResolvedTasksSchemaMapping,
+    externalId: string
+  ): Promise<ProposalWriteResult> {
     const serialized = this.serializer.serialize({
       proposal,
       meetingId,
@@ -318,7 +358,6 @@ export class NotionTaskWriter {
       resolveNotionProjectId: this.resolveNotionProjectId,
     });
 
-    const externalId = serialized.externalProposalId;
     const diagnostics: Array<{
       level: "INFO" | "WARNING" | "ERROR";
       message: string;
@@ -339,13 +378,22 @@ export class NotionTaskWriter {
         // If getPage fails, continue with registered data
       }
     } else {
-      // Query data source in Notion with pagination handling
+      // Query data source in Notion with exhaustive pagination handling
       try {
         let hasMore = true;
         let startCursor: string | undefined = undefined;
         const matchingPages: NotionPageResponse[] = [];
+        const MAX_PAGES = 50; // Safety cap of 50 pages * 100 = 5,000 records
+        let pagesQueried = 0;
+        let reachedSafetyCap = false;
 
-        while (hasMore && matchingPages.length === 0) {
+        while (hasMore) {
+          pagesQueried++;
+          if (pagesQueried > MAX_PAGES) {
+            reachedSafetyCap = true;
+            break;
+          }
+
           const queryResult = await this.client.queryDataSource(dataSourceId, {
             page_size: 100,
             start_cursor: startCursor,
@@ -379,14 +427,31 @@ export class NotionTaskWriter {
           if (!queryResult.next_cursor) break;
         }
 
-        if (matchingPages.length > 1) {
-          diagnostics.push({
-            level: "WARNING",
-            message: `Detected ${matchingPages.length} duplicate pages in Notion with Proposal ID "${externalId}". Selecting primary page ${matchingPages[0].id}.`,
-          });
+        if (reachedSafetyCap) {
+          const message = `Query pagination exceeded safety cap of ${MAX_PAGES} pages while searching data source "${dataSourceId}". Incomplete scan cannot safely determine if proposal exists.`;
+          diagnostics.push({ level: "ERROR", message });
+          return {
+            proposalId: proposal.id,
+            status: "FAILED",
+            error: message,
+            diagnostics,
+          };
         }
 
-        if (matchingPages.length > 0) {
+        // Multiple duplicate pages detected: Fail closed without arbitrary picking
+        if (matchingPages.length > 1) {
+          const duplicateIds = matchingPages.map((p) => p.id).join(", ");
+          const message = `Duplicate pages detected in Notion for Proposal ID "${externalId}": [${duplicateIds}]. Cannot safely determine target page; halting without arbitrary choice.`;
+          diagnostics.push({ level: "ERROR", message });
+          return {
+            proposalId: proposal.id,
+            status: "FAILED",
+            error: message,
+            diagnostics,
+          };
+        }
+
+        if (matchingPages.length === 1) {
           const matchedPage = matchingPages[0];
           actualPageProperties = matchedPage.properties;
 
@@ -448,6 +513,12 @@ export class NotionTaskWriter {
         } else if (prevHash && currentHash && currentHash !== prevHash) {
           existingPage.isHumanEdited = true;
           existingPage.humanEditReason = `Managed fields hash mismatch on draft proposal (page: ${currentHash}, expected: ${prevHash})`;
+        } else if (!prevSnapshot && !prevHash && !mapping.mappedFields.proposalHash) {
+          // If no Proposal Hash property exists and no in-memory baseline exists (e.g. after restart),
+          // fail closed to protect human edits
+          existingPage.isHumanEdited = true;
+          existingPage.humanEditReason =
+            "Data source lacks 'Proposal Hash' property and in-memory baseline was lost across process restart; update halted to prevent clobbering human edits";
         }
       }
     }

@@ -257,12 +257,14 @@ export interface TasksPropertyMappingConfig {
   assigneeField?: string;          // Candidate: "Assignee", "Owner", "Person"
   dueDateField?: string;           // Candidate: "Due Date", "Due", "Deadline"
   projectField?: string;           // Candidate: "Project", "Projects"
+  expectedProjectDataSourceId?: string; // Explicit verification of relation target data source
   executionStatusField?: string;   // Candidate: "Status", "Execution Status"
   reviewStatusField?: string;      // Candidate: "Review Status", "Ops Brain Status"
   sourceMeetingField?: string;     // Candidate: "Source Meeting", "Meeting"
   proposalIdField?: string;        // Candidate: "Proposal ID", "Proposal Id"
   proposalVersionField?: string;   // Candidate: "Proposal Version", "Version"
   proposalHashField?: string;      // Candidate: "Proposal Hash", "Managed Hash"
+  requireProposalHash?: boolean;   // Require proposal hash property for updates to prevent clobbering
   ambiguityFlagsField?: string;    // Candidate: "Ambiguity Flags", "Flags"
 }
 
