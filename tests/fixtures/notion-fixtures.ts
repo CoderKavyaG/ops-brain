@@ -283,6 +283,7 @@ export const sampleNativeMeetingNotesBlockReady: NotionBlockObject = {
   meeting_notes: {
     title: "Sprint Planning & Infra Architecture",
     status: "notes_ready",
+    is_full_page: false,
     calendar_event: {
       id: "cal-evt-999",
       start: "2026-11-20T10:00:00.000Z",
@@ -300,6 +301,55 @@ export const sampleNativeMeetingNotesBlockReady: NotionBlockObject = {
     },
     summary_block_id: "blk-summary-sub-1",
     notes_block_id: "blk-notes-sub-1",
+    transcript_block_id: "blk-transcript-container-1",
+  },
+};
+
+/**
+ * Dedicated full-page meeting notes block (November 16, 2026 Notion changelog):
+ * `is_full_page: true`, start_time with preserved offset `-05:00`, Notion attendee IDs, no calendar time_zone.
+ */
+export const sampleFullPageMeetingNotesBlock: NotionBlockObject = {
+  id: "blk-fullpage-mn-1",
+  type: "meeting_notes",
+  has_children: false,
+  meeting_notes: {
+    title: "Full Page Executive Review",
+    status: "notes_ready",
+    is_full_page: true,
+    calendar_event: {
+      event_id: "cal-evt-fullpage-101",
+      start_time: "2026-11-20T10:00:00-05:00",
+      end_time: "2026-11-20T11:00:00-05:00",
+      attendees: [
+        { user_id: "usr_notion_alice_987" },
+        { user_id: "usr_notion_bob_654" },
+      ],
+    },
+    transcript_block_id: "blk-transcript-container-1",
+  },
+};
+
+/**
+ * Embedded meeting notes block inside a regular page:
+ * `is_full_page: false`.
+ */
+export const sampleEmbeddedMeetingNotesBlock: NotionBlockObject = {
+  id: "blk-embedded-mn-1",
+  type: "meeting_notes",
+  has_children: false,
+  meeting_notes: {
+    title: "Embedded Team Retrospective",
+    status: "notes_ready",
+    is_full_page: false,
+    calendar_event: {
+      event_id: "cal-evt-embedded-202",
+      start_time: "2026-11-20T15:00:00Z",
+      end_time: "2026-11-20T16:00:00Z",
+      attendees: [
+        { name: "Alice Smith" },
+      ],
+    },
     transcript_block_id: "blk-transcript-container-1",
   },
 };

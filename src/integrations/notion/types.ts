@@ -24,17 +24,26 @@ export type MeetingNotesLifecycleStatus =
 
 /**
  * Structure of the native Notion meeting_notes / transcription block data.
+ * Supports both embedded meeting notes and full-page meeting notes (November 16, 2026 changelog).
  */
 export interface NotionMeetingNotesBlockData {
   title?: string;
   status: MeetingNotesLifecycleStatus;
+  is_full_page?: boolean; // True when page itself is a dedicated full-page meeting note
   calendar_event?: {
     id?: string;
-    start?: string;
-    end?: string;
-    time_zone?: string;
+    event_id?: string;     // Documented Google/Outlook calendar event ID
+    start_time?: string;   // Documented ISO timestamp (e.g. "2026-11-20T10:00:00.000Z" or with offset "+05:30")
+    end_time?: string;     // Documented ISO timestamp
+    start?: string;        // Backward-compatible alias for start_time
+    end?: string;          // Backward-compatible alias for end_time
+    time_zone?: string;    // Optional; not guaranteed in all calendar event payloads
     organizer?: string;
-    attendees?: Array<{ name?: string; email?: string }>;
+    attendees?: Array<{
+      user_id?: string;    // Documented Notion user ID (requires identity resolution)
+      name?: string;
+      email?: string;
+    }>;
   };
   recording_window?: {
     start?: string;
@@ -262,6 +271,7 @@ export interface NotionIngestionResult {
   meetingInput: MeetingInput | null;
   parsedContent?: ParsedBlockContent;
   lifecycleStatus?: MeetingNotesLifecycleStatus;
+  isFullPage?: boolean;      // True when meeting note is a standalone full-page meeting note
   sourceIdentity: string;    // Stable ingestion identity: "notion:<pageId>:<sourceVersion>"
   sourcePageUrl?: string;    // Direct URL: "https://www.notion.so/<pageId>"
   sourceBlockId?: string;    // Meeting notes block ID if native
@@ -273,6 +283,29 @@ export interface NotionIngestionResult {
   lastEditedTime?: string;
   sourceVersion?: string;
 }
+
+/**
+ * OFFICIAL NOTION WEBHOOK COMPATIBILITY NOTE:
+ *
+ * Current Notion Webhook events supported by Notion Integrations:
+ * - `page.created`: Triggered when a new page or meeting notes page is created.
+ * - `page.properties_updated`: Triggered when page properties change (e.g., status, date, title).
+ * - `page.content_edited`: Triggered when block contents or transcripts are updated/appended.
+ * - `page.deleted`: Triggered when a page is trashed.
+ * - `page.undeleted`: Triggered when a page is restored from trash.
+ *
+ * Handshake: Webhook configuration requires returning the `verification_challenge` token.
+ * Verification: Incoming requests must be verified via HMAC-SHA256 signature against `x-notion-signature`.
+ */
+
+/**
+ * ATTENDEE IDENTITY RESOLUTION NOTE:
+ *
+ * Documented Notion `calendar_event.attendees` contains Notion user IDs (`user_id`).
+ * These Notion user IDs must NEVER be assumed to match internal Ops Brain team member IDs (`usr-1`, `usr-alice`).
+ * Without an explicit identity-resolution step (e.g. querying Notion User API `GET /v1/users/{id}` to fetch
+ * `person.email` and matching against `TeamMember.email`), Notion attendee IDs remain raw external identifiers.
+ */
 
 /**
  * APPROVAL IDENTITY DISTINCTION WARNING:

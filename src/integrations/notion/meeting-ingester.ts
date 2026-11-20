@@ -190,6 +190,7 @@ export class NotionMeetingIngester {
     const data = native.data;
     const blockId = native.blockId;
     const lifecycleStatus: MeetingNotesLifecycleStatus = data.status;
+    const isFullPage = data.is_full_page === true;
 
     // Check lifecycle status
     if (lifecycleStatus === "transcription_failed") {
@@ -199,6 +200,7 @@ export class NotionMeetingIngester {
         meetingInput: null,
         parsedContent: parsed,
         lifecycleStatus,
+        isFullPage,
         sourceIdentity,
         sourcePageUrl,
         sourceBlockId: blockId,
@@ -224,6 +226,7 @@ export class NotionMeetingIngester {
         meetingInput: null,
         parsedContent: parsed,
         lifecycleStatus,
+        isFullPage,
         sourceIdentity,
         sourcePageUrl,
         sourceBlockId: blockId,
@@ -293,6 +296,7 @@ export class NotionMeetingIngester {
         meetingInput: null,
         parsedContent: effectiveParsed,
         lifecycleStatus,
+        isFullPage,
         sourceIdentity,
         sourcePageUrl,
         sourceBlockId: blockId,
@@ -356,13 +360,14 @@ export class NotionMeetingIngester {
       meetingInput: parseResult.data,
       parsedContent: effectiveParsed,
       lifecycleStatus,
+      isFullPage,
       sourceIdentity,
       sourcePageUrl,
       sourceBlockId: blockId,
       diagnostics: [
         {
           level: "INFO",
-          message: `Successfully ingested native Notion AI meeting notes "${parseResult.data.title}" (status: notes_ready)`,
+          message: `Successfully ingested native Notion AI meeting notes "${parseResult.data.title}" (status: notes_ready, full_page: ${isFullPage})`,
         },
       ],
       retrievedAt,
@@ -507,6 +512,7 @@ export class NotionMeetingIngester {
       pageId: cleanId,
       meetingInput: parseResult.data,
       parsedContent: parsed,
+      isFullPage: false,
       sourceIdentity,
       sourcePageUrl,
       diagnostics: [
@@ -528,12 +534,14 @@ export class NotionMeetingIngester {
     data: NonNullable<ParsedBlockContent["nativeMeetingNotes"]>["data"],
     page: NotionPageResponse
   ): string {
-    if (data.calendar_event?.start) {
-      const raw = data.calendar_event.start;
+    const raw =
+      data.calendar_event?.start_time ?? data.calendar_event?.start;
+    if (raw) {
       if (raw.includes("T")) {
         const parsed = new Date(raw);
         if (!isNaN(parsed.getTime())) {
-          return parsed.toISOString();
+          // Preserve the original ISO string with timezone offset (e.g. "+05:30", "-05:00", or "Z")
+          return raw;
         }
       } else if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
         return `${raw}T10:00:00.000Z`;
@@ -546,14 +554,14 @@ export class NotionMeetingIngester {
     data: NonNullable<ParsedBlockContent["nativeMeetingNotes"]>["data"],
     page: NotionPageResponse
   ): string {
-    // 1. Explicit timezone from calendar event metadata
+    // 1. Explicit IANA timezone from calendar event metadata (do not guess from offset)
     if (data.calendar_event?.time_zone) {
       const tz = data.calendar_event.time_zone.trim();
       if (isValidIanaTimezone(tz)) {
         return tz;
       }
     }
-    // 2. Page property or configured workspace timezone
+    // 2. Page property or configured workspace timezone (returns "UNKNOWN" if neither exists)
     return this.extractTimezone(page);
   }
 
@@ -562,10 +570,18 @@ export class NotionMeetingIngester {
     page: NotionPageResponse
   ): string[] {
     if (data.calendar_event?.attendees && Array.isArray(data.calendar_event.attendees)) {
-      const names = data.calendar_event.attendees
-        .map((a) => a.name || a.email || "")
-        .filter((n) => n.trim().length > 0);
-      if (names.length > 0) return names;
+      const attendees = data.calendar_event.attendees
+        .map((a) => {
+          if (a.name && a.name.trim()) return a.name.trim();
+          if (a.email && a.email.trim()) return a.email.trim();
+          if (a.user_id && a.user_id.trim()) {
+            // Documented Notion user ID (not yet resolved to internal member ID)
+            return a.user_id.trim();
+          }
+          return "";
+        })
+        .filter((n) => n.length > 0);
+      if (attendees.length > 0) return attendees;
     }
     return this.extractAttendees(page);
   }

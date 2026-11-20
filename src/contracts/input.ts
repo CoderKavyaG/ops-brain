@@ -27,7 +27,7 @@ export const MeetingInputSchema = z
     content: z.string().min(1, "Meeting content cannot be empty"),
     meetingDate: z
       .string()
-      .datetime({ message: "Invalid ISO 8601 meeting timestamp" }),
+      .datetime({ offset: true, message: "Invalid ISO 8601 meeting timestamp" }),
     timezone: z
       .string()
       .min(1, "Timezone cannot be empty")

@@ -18,6 +18,8 @@ import {
   sampleNativeMeetingNotesMissingTranscriptId,
   sampleTranscriptContainerChildren,
   sampleNestedTranscriptChildren,
+  sampleFullPageMeetingNotesBlock,
+  sampleEmbeddedMeetingNotesBlock,
 } from "../../fixtures/notion-fixtures.js";
 import {
   sampleTeamDirectory,
@@ -512,5 +514,143 @@ describe("NotionMeetingIngester", () => {
     expect(pipelineResult.proposals[0].title).toBe("Complete database schema migration");
     expect(pipelineResult.proposals[0].owner.resolvedMemberId).toBe("usr-1");
     expect(pipelineResult.proposals[0].dueDate.resolvedDate).toBe("2026-11-24");
+  });
+
+  it("supports full-page meeting notes (is_full_page: true) and preserves calendar offsets and attendee IDs", async () => {
+    const mockClient = new NotionApiClient({
+      apiKey: "secret_test_token_12345",
+      fetchFn: vi.fn(async (url: string | URL | Request) => {
+        const urlStr = url.toString();
+        if (urlStr.includes("/pages/")) {
+          // Page without explicit timezone in properties
+          return new Response(JSON.stringify(samplePageWithoutTimezone), { status: 200 });
+        }
+        if (urlStr.includes("blktranscriptcontainer1")) {
+          const resp: NotionBlockChildrenResponse = {
+            object: "list",
+            results: sampleTranscriptContainerChildren,
+            next_cursor: null,
+            has_more: false,
+          };
+          return new Response(JSON.stringify(resp), { status: 200 });
+        }
+        if (urlStr.includes("/blocks/")) {
+          const resp: NotionBlockChildrenResponse = {
+            object: "list",
+            results: [sampleFullPageMeetingNotesBlock],
+            next_cursor: null,
+            has_more: false,
+          };
+          return new Response(JSON.stringify(resp), { status: 200 });
+        }
+        return new Response("Not found", { status: 404 });
+      }) as any,
+    });
+
+    const ingester = new NotionMeetingIngester({ client: mockClient });
+    const result = await ingester.ingestMeeting(samplePageWithoutTimezone.id);
+
+    expect(result.status).toBe("SUCCESS");
+    expect(result.isFullPage).toBe(true);
+    // Preserves exact offset from start_time: "2026-11-20T10:00:00-05:00"
+    expect(result.meetingInput?.meetingDate).toBe("2026-11-20T10:00:00-05:00");
+    // Offset is not an IANA timezone; without workspace configuration, timezone remains UNKNOWN
+    expect(result.meetingInput?.timezone).toBe("UNKNOWN");
+    // Notion attendee user IDs are retained without unsupported guessing
+    expect(result.meetingInput?.attendees).toEqual([
+      "usr_notion_alice_987",
+      "usr_notion_bob_654",
+    ]);
+  });
+
+  it("supports embedded meeting notes (is_full_page: false)", async () => {
+    const mockClient = new NotionApiClient({
+      apiKey: "secret_test_token_12345",
+      fetchFn: vi.fn(async (url: string | URL | Request) => {
+        const urlStr = url.toString();
+        if (urlStr.includes("/pages/")) {
+          return new Response(JSON.stringify(sampleNotionPage), { status: 200 });
+        }
+        if (urlStr.includes("blktranscriptcontainer1")) {
+          const resp: NotionBlockChildrenResponse = {
+            object: "list",
+            results: sampleTranscriptContainerChildren,
+            next_cursor: null,
+            has_more: false,
+          };
+          return new Response(JSON.stringify(resp), { status: 200 });
+        }
+        if (urlStr.includes("/blocks/")) {
+          const resp: NotionBlockChildrenResponse = {
+            object: "list",
+            results: [sampleEmbeddedMeetingNotesBlock],
+            next_cursor: null,
+            has_more: false,
+          };
+          return new Response(JSON.stringify(resp), { status: 200 });
+        }
+        return new Response("Not found", { status: 404 });
+      }) as any,
+    });
+
+    const ingester = new NotionMeetingIngester({ client: mockClient });
+    const result = await ingester.ingestMeeting(sampleNotionPage.id);
+
+    expect(result.status).toBe("SUCCESS");
+    expect(result.isFullPage).toBe(false);
+    expect(result.meetingInput?.title).toBe("Embedded Team Retrospective");
+    expect(result.meetingInput?.meetingDate).toBe("2026-11-20T15:00:00Z");
+  });
+
+  it("resolves relative dates using workspace timezone when calendar has offset but no IANA timezone", async () => {
+    const mockClient = new NotionApiClient({
+      apiKey: "secret_test_token_12345",
+      fetchFn: vi.fn(async (url: string | URL | Request) => {
+        const urlStr = url.toString();
+        if (urlStr.includes("/pages/")) {
+          return new Response(JSON.stringify(samplePageWithoutTimezone), { status: 200 });
+        }
+        if (urlStr.includes("blktranscriptcontainer1")) {
+          const resp: NotionBlockChildrenResponse = {
+            object: "list",
+            results: sampleTranscriptContainerChildren,
+            next_cursor: null,
+            has_more: false,
+          };
+          return new Response(JSON.stringify(resp), { status: 200 });
+        }
+        if (urlStr.includes("/blocks/")) {
+          const resp: NotionBlockChildrenResponse = {
+            object: "list",
+            results: [sampleFullPageMeetingNotesBlock],
+            next_cursor: null,
+            has_more: false,
+          };
+          return new Response(JSON.stringify(resp), { status: 200 });
+        }
+        return new Response("Not found", { status: 404 });
+      }) as any,
+    });
+
+    const ingester = new NotionMeetingIngester({
+      client: mockClient,
+      propertyMapping: {
+        workspaceTimezone: "America/New_York",
+      },
+    });
+    const result = await ingester.ingestMeeting(samplePageWithoutTimezone.id);
+
+    expect(result.status).toBe("SUCCESS");
+    expect(result.meetingInput?.meetingDate).toBe("2026-11-20T10:00:00-05:00");
+    expect(result.meetingInput?.timezone).toBe("America/New_York");
+
+    // Relative date resolution now succeeds using workspace timezone
+    const tomorrowResult = resolveDate(
+      "tomorrow",
+      result.meetingInput!.meetingDate,
+      result.meetingInput!.timezone
+    );
+    expect(tomorrowResult.status).toBe("RESOLVED");
+    expect(tomorrowResult.resolvedDate).toBe("2026-11-21");
   });
 });
