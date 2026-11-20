@@ -1,0 +1,46 @@
+{
+  "exampleResult": {
+    "exampleId": "EX-19",
+    "description": "Two distinct independent tasks with no dependencies",
+    "tags": [
+      "independent-tasks"
+    ],
+    "passed": false,
+    "expectedTasksCount": 2,
+    "extractedTasksCount": 2,
+    "matchedTasksCount": 2,
+    "errors": [
+      {
+        "type": "WRONG_DATE",
+        "message": "Expected date '2026-11-26', got 'AMBIGUOUS'",
+        "taskTitle": "Upgrade server memory"
+      },
+      {
+        "type": "WRONG_DATE",
+        "message": "Expected date '2026-11-25', got 'AMBIGUOUS'",
+        "taskTitle": "Write marketing email"
+      }
+    ]
+  },
+  "truePositives": 2,
+  "falsePositives": 0,
+  "falseNegatives": 0,
+  "ownerCorrect": 2,
+  "ownerCovered": 2,
+  "dateCorrect": 0,
+  "dateCovered": 0,
+  "projectCorrect": 2,
+  "projectCovered": 2,
+  "expectedUnassignedOwnerCount": 0,
+  "unsupportedOwnerCount": 0,
+  "expectedUnsetDateCount": 0,
+  "unsupportedDateCount": 0,
+  "evidenceCorrect": 2,
+  "ambiguityCorrect": 0,
+  "correctlyFlaggedAmbiguityCount": 0,
+  "missedAmbiguityCount": 0,
+  "incorrectlyFlaggedAmbiguityCount": 2,
+  "expectedDepsCount": 0,
+  "extractedDepsCount": 0,
+  "matchedDepsCount": 0
+}

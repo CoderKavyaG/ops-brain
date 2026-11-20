@@ -1,0 +1,42 @@
+{
+  "exampleResult": {
+    "exampleId": "EX-07",
+    "description": "Explicitly unassigned milestone event",
+    "tags": [
+      "unassigned-milestone",
+      "consensus"
+    ],
+    "passed": false,
+    "expectedTasksCount": 1,
+    "extractedTasksCount": 1,
+    "matchedTasksCount": 1,
+    "errors": [
+      {
+        "type": "WRONG_DATE",
+        "message": "Expected date '2026-12-15', got 'AMBIGUOUS'",
+        "taskTitle": "Reach brand expansion milestone"
+      }
+    ]
+  },
+  "truePositives": 1,
+  "falsePositives": 0,
+  "falseNegatives": 0,
+  "ownerCorrect": 1,
+  "ownerCovered": 1,
+  "dateCorrect": 0,
+  "dateCovered": 0,
+  "projectCorrect": 1,
+  "projectCovered": 1,
+  "expectedUnassignedOwnerCount": 1,
+  "unsupportedOwnerCount": 0,
+  "expectedUnsetDateCount": 0,
+  "unsupportedDateCount": 0,
+  "evidenceCorrect": 1,
+  "ambiguityCorrect": 0,
+  "correctlyFlaggedAmbiguityCount": 0,
+  "missedAmbiguityCount": 0,
+  "incorrectlyFlaggedAmbiguityCount": 1,
+  "expectedDepsCount": 0,
+  "extractedDepsCount": 0,
+  "matchedDepsCount": 0
+}

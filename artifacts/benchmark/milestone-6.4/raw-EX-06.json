@@ -1,0 +1,31 @@
+{
+  "exampleId": "EX-06",
+  "meetingId": "m-06",
+  "model": "baidu/ernie-5.5-flash-preview:free",
+  "timestamp": "2026-11-20T01:34:45.843Z",
+  "rawModelOutput": "{\n  \"tasks\": [\n    {\n      \"tempId\": \"T1\",\n      \"title\": \"Execute the portal launch milestone\",\n      \"description\": \"Team will execute the portal launch milestone on 2026-12-10.\",\n      \"rawOwner\": null,\n      \"rawDueDate\": \"2026-12-10\",\n      \"rawProject\": \"portal launch milestone\",\n      \"rawDependencies\": [],\n      \"isConditional\": false,\n      \"evidenceQuote\": \"Consensus: \\\"Team will execute the portal launch milestone on 2026-12-10.\\\"\",\n      \"confidence\": \"HIGH\"\n    }\n  ]\n}",
+  "parsedResult": {
+    "tasks": [
+      {
+        "tempId": "T1",
+        "title": "Execute the portal launch milestone",
+        "description": "Team will execute the portal launch milestone on 2026-12-10.",
+        "rawOwner": null,
+        "rawDueDate": "2026-12-10",
+        "rawProject": "portal launch milestone",
+        "rawDependencies": [],
+        "evidenceQuote": "Consensus: \"Team will execute the portal launch milestone on 2026-12-10.\"",
+        "confidence": "HIGH",
+        "isConditional": false
+      }
+    ]
+  },
+  "telemetry": {
+    "model": "baidu/ernie-5.5-flash-preview:free",
+    "durationMs": 3221,
+    "status": 200,
+    "promptTokens": 835,
+    "completionTokens": 377,
+    "totalTokens": 1212
+  }
+}

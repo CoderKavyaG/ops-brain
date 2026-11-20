@@ -1,0 +1,30 @@
+{
+  "exampleId": "EX-04",
+  "meetingId": "m-04",
+  "model": "baidu/ernie-5.5-flash-preview:free",
+  "timestamp": "2026-11-20T01:02:11.315Z",
+  "rawModelOutput": "{\n  \"tasks\": [\n    {\n      \"tempId\": \"T1\",\n      \"title\": \"Complete payment gateway integration\",\n      \"description\": \"Complete payment gateway integration for the web portal.\",\n      \"rawOwner\": \"Aman\",\n      \"rawDueDate\": \"2026-11-28\",\n      \"rawProject\": \"web portal\",\n      \"rawDependencies\": [],\n      \"evidenceQuote\": \"Aman payment gateway integration complete kar dega by 2026-11-28 for web portal.\",\n      \"confidence\": \"HIGH\"\n    }\n  ]\n}",
+  "parsedResult": {
+    "tasks": [
+      {
+        "tempId": "T1",
+        "title": "Complete payment gateway integration",
+        "description": "Complete payment gateway integration for the web portal.",
+        "rawOwner": "Aman",
+        "rawDueDate": "2026-11-28",
+        "rawProject": "web portal",
+        "rawDependencies": [],
+        "evidenceQuote": "Aman payment gateway integration complete kar dega by 2026-11-28 for web portal.",
+        "confidence": "HIGH"
+      }
+    ]
+  },
+  "telemetry": {
+    "model": "baidu/ernie-5.5-flash-preview:free",
+    "durationMs": 2356,
+    "status": 200,
+    "promptTokens": 710,
+    "completionTokens": 240,
+    "totalTokens": 950
+  }
+}

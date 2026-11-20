@@ -1,0 +1,30 @@
+{
+  "exampleId": "EX-03",
+  "meetingId": "m-03",
+  "model": "baidu/ernie-5.5-flash-preview:free",
+  "timestamp": "2026-11-20T01:08:05.159Z",
+  "rawModelOutput": "{\n  \"tasks\": [\n    {\n      \"tempId\": \"T1\",\n      \"title\": \"Finalize the marketing ad copy\",\n      \"description\": null,\n      \"rawOwner\": \"Priya\",\n      \"rawDueDate\": \"2026-11-24\",\n      \"rawProject\": null,\n      \"rawDependencies\": [],\n      \"evidenceQuote\": \"Priya will finalize the marketing ad copy by 2026-11-24, baki sab ready hai.\",\n      \"confidence\": \"HIGH\"\n    }\n  ]\n}",
+  "parsedResult": {
+    "tasks": [
+      {
+        "tempId": "T1",
+        "title": "Finalize the marketing ad copy",
+        "description": "",
+        "rawOwner": "Priya",
+        "rawDueDate": "2026-11-24",
+        "rawProject": null,
+        "rawDependencies": [],
+        "evidenceQuote": "Priya will finalize the marketing ad copy by 2026-11-24, baki sab ready hai.",
+        "confidence": "HIGH"
+      }
+    ]
+  },
+  "telemetry": {
+    "model": "baidu/ernie-5.5-flash-preview:free",
+    "durationMs": 1817,
+    "status": 200,
+    "promptTokens": 716,
+    "completionTokens": 304,
+    "totalTokens": 1020
+  }
+}

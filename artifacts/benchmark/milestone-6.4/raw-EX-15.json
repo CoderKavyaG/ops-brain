@@ -1,0 +1,31 @@
+{
+  "exampleId": "EX-15",
+  "meetingId": "m-15",
+  "model": "baidu/ernie-5.5-flash-preview:free",
+  "timestamp": "2026-11-20T01:34:54.465Z",
+  "rawModelOutput": "{\n  \"tasks\": [\n    {\n      \"tempId\": \"T1\",\n      \"title\": \"Set up the staging sandbox environment\",\n      \"description\": \"Vikram will set up the staging sandbox environment if the client signs the contract.\",\n      \"rawOwner\": \"Vikram\",\n      \"rawDueDate\": null,\n      \"rawProject\": null,\n      \"rawDependencies\": [],\n      \"isConditional\": true,\n      \"evidenceQuote\": \"If the client signs the contract, Vikram will set up the staging sandbox environment.\",\n      \"confidence\": \"HIGH\"\n    }\n  ]\n}",
+  "parsedResult": {
+    "tasks": [
+      {
+        "tempId": "T1",
+        "title": "Set up the staging sandbox environment",
+        "description": "Vikram will set up the staging sandbox environment if the client signs the contract.",
+        "rawOwner": "Vikram",
+        "rawDueDate": null,
+        "rawProject": null,
+        "rawDependencies": [],
+        "evidenceQuote": "If the client signs the contract, Vikram will set up the staging sandbox environment.",
+        "confidence": "HIGH",
+        "isConditional": true
+      }
+    ]
+  },
+  "telemetry": {
+    "model": "baidu/ernie-5.5-flash-preview:free",
+    "durationMs": 2535,
+    "status": 200,
+    "promptTokens": 836,
+    "completionTokens": 238,
+    "totalTokens": 1074
+  }
+}

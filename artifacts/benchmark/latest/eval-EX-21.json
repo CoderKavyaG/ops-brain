@@ -1,0 +1,36 @@
+{
+  "exampleResult": {
+    "exampleId": "EX-21",
+    "description": "Social conversation with no commitments",
+    "tags": [
+      "chitchat",
+      "no-task"
+    ],
+    "passed": true,
+    "expectedTasksCount": 0,
+    "extractedTasksCount": 0,
+    "matchedTasksCount": 0,
+    "errors": []
+  },
+  "truePositives": 0,
+  "falsePositives": 0,
+  "falseNegatives": 0,
+  "ownerCorrect": 0,
+  "ownerCovered": 0,
+  "dateCorrect": 0,
+  "dateCovered": 0,
+  "projectCorrect": 0,
+  "projectCovered": 0,
+  "expectedUnassignedOwnerCount": 0,
+  "unsupportedOwnerCount": 0,
+  "expectedUnsetDateCount": 0,
+  "unsupportedDateCount": 0,
+  "evidenceCorrect": 0,
+  "ambiguityCorrect": 0,
+  "correctlyFlaggedAmbiguityCount": 0,
+  "missedAmbiguityCount": 0,
+  "incorrectlyFlaggedAmbiguityCount": 0,
+  "expectedDepsCount": 0,
+  "extractedDepsCount": 0,
+  "matchedDepsCount": 0
+}

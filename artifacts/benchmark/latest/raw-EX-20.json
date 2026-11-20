@@ -1,0 +1,53 @@
+{
+  "exampleId": "EX-20",
+  "meetingId": "m-20",
+  "model": "baidu/ernie-5.5-flash-preview:free",
+  "timestamp": "2026-11-20T01:10:26.702Z",
+  "rawModelOutput": "{\n  \"tasks\": [\n    {\n      \"tempId\": \"T1\",\n      \"title\": \"Build the API schema\",\n      \"description\": \"Aman will build the API schema after Vikram finishes the database tables.\",\n      \"rawOwner\": \"Aman\",\n      \"rawDueDate\": null,\n      \"rawProject\": null,\n      \"rawDependencies\": [\n        {\n          \"taskReference\": \"T2\",\n          \"relationshipType\": \"DEPENDS_ON\",\n          \"evidenceQuote\": \"Aman will build the API schema once Vikram finishes the database tables.\"\n        }\n      ],\n      \"evidenceQuote\": \"Aman will build the API schema once Vikram finishes the database tables.\",\n      \"confidence\": \"HIGH\"\n    },\n    {\n      \"tempId\": \"T2\",\n      \"title\": \"Build the database tables\",\n      \"description\": \"Vikram will build the database tables after Aman finishes the API schema.\",\n      \"rawOwner\": \"Vikram\",\n      \"rawDueDate\": null,\n      \"rawProject\": null,\n      \"rawDependencies\": [\n        {\n          \"taskReference\": \"T1\",\n          \"relationshipType\": \"DEPENDS_ON\",\n          \"evidenceQuote\": \"Vikram will build the database tables once Aman finishes the API schema.\"\n        }\n      ],\n      \"evidenceQuote\": \"Vikram will build the database tables once Aman finishes the API schema.\",\n      \"confidence\": \"HIGH\"\n    }\n  ]\n}",
+  "parsedResult": {
+    "tasks": [
+      {
+        "tempId": "T1",
+        "title": "Build the API schema",
+        "description": "Aman will build the API schema after Vikram finishes the database tables.",
+        "rawOwner": "Aman",
+        "rawDueDate": null,
+        "rawProject": null,
+        "rawDependencies": [
+          {
+            "taskReference": "T2",
+            "relationshipType": "DEPENDS_ON",
+            "evidenceQuote": "Aman will build the API schema once Vikram finishes the database tables."
+          }
+        ],
+        "evidenceQuote": "Aman will build the API schema once Vikram finishes the database tables.",
+        "confidence": "HIGH"
+      },
+      {
+        "tempId": "T2",
+        "title": "Build the database tables",
+        "description": "Vikram will build the database tables after Aman finishes the API schema.",
+        "rawOwner": "Vikram",
+        "rawDueDate": null,
+        "rawProject": null,
+        "rawDependencies": [
+          {
+            "taskReference": "T1",
+            "relationshipType": "DEPENDS_ON",
+            "evidenceQuote": "Vikram will build the database tables once Aman finishes the API schema."
+          }
+        ],
+        "evidenceQuote": "Vikram will build the database tables once Aman finishes the API schema.",
+        "confidence": "HIGH"
+      }
+    ]
+  },
+  "telemetry": {
+    "model": "baidu/ernie-5.5-flash-preview:free",
+    "durationMs": 2901,
+    "status": 200,
+    "promptTokens": 724,
+    "completionTokens": 472,
+    "totalTokens": 1196
+  }
+}

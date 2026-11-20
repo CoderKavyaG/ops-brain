@@ -1,0 +1,36 @@
+{
+  "exampleId": "EX-17",
+  "meetingId": "m-17",
+  "model": "baidu/ernie-5.5-flash-preview:free",
+  "timestamp": "2026-11-20T01:10:02.368Z",
+  "rawModelOutput": "{\n  \"tasks\": [\n    {\n      \"tempId\": \"T1\",\n      \"title\": \"Deploy web portal\",\n      \"description\": \"Vikram will deploy the web portal once the legacy SAP export is ready.\",\n      \"rawOwner\": \"Vikram\",\n      \"rawDueDate\": \"2026-11-30\",\n      \"rawProject\": \"web portal\",\n      \"rawDependencies\": [\n        {\n          \"taskReference\": \"legacy SAP export\",\n          \"relationshipType\": \"DEPENDS_ON\",\n          \"evidenceQuote\": \"once the legacy SAP export is ready\"\n        }\n      ],\n      \"evidenceQuote\": \"Vikram will deploy web portal by 2026-11-30 once the legacy SAP export is ready.\",\n      \"confidence\": \"HIGH\"\n    }\n  ]\n}",
+  "parsedResult": {
+    "tasks": [
+      {
+        "tempId": "T1",
+        "title": "Deploy web portal",
+        "description": "Vikram will deploy the web portal once the legacy SAP export is ready.",
+        "rawOwner": "Vikram",
+        "rawDueDate": "2026-11-30",
+        "rawProject": "web portal",
+        "rawDependencies": [
+          {
+            "taskReference": "legacy SAP export",
+            "relationshipType": "DEPENDS_ON",
+            "evidenceQuote": "once the legacy SAP export is ready"
+          }
+        ],
+        "evidenceQuote": "Vikram will deploy web portal by 2026-11-30 once the legacy SAP export is ready.",
+        "confidence": "HIGH"
+      }
+    ]
+  },
+  "telemetry": {
+    "model": "baidu/ernie-5.5-flash-preview:free",
+    "durationMs": 2528,
+    "status": 200,
+    "promptTokens": 711,
+    "completionTokens": 413,
+    "totalTokens": 1124
+  }
+}

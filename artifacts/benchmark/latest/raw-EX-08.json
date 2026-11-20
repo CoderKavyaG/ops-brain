@@ -1,0 +1,30 @@
+{
+  "exampleId": "EX-08",
+  "meetingId": "m-08",
+  "model": "baidu/ernie-5.5-flash-preview:free",
+  "timestamp": "2026-11-20T01:08:50.650Z",
+  "rawModelOutput": "{\n  \"tasks\": [\n    {\n      \"tempId\": \"T1\",\n      \"title\": \"Review checkout wireframes\",\n      \"description\": \"Alex will review the checkout wireframes by 2026-11-25.\",\n      \"rawOwner\": \"Alex\",\n      \"rawDueDate\": \"2026-11-25\",\n      \"rawProject\": null,\n      \"rawDependencies\": [],\n      \"evidenceQuote\": \"Alex will review the checkout wireframes by 2026-11-25.\",\n      \"confidence\": \"HIGH\"\n    }\n  ]\n}",
+  "parsedResult": {
+    "tasks": [
+      {
+        "tempId": "T1",
+        "title": "Review checkout wireframes",
+        "description": "Alex will review the checkout wireframes by 2026-11-25.",
+        "rawOwner": "Alex",
+        "rawDueDate": "2026-11-25",
+        "rawProject": null,
+        "rawDependencies": [],
+        "evidenceQuote": "Alex will review the checkout wireframes by 2026-11-25.",
+        "confidence": "HIGH"
+      }
+    ]
+  },
+  "telemetry": {
+    "model": "baidu/ernie-5.5-flash-preview:free",
+    "durationMs": 1882,
+    "status": 200,
+    "promptTokens": 702,
+    "completionTokens": 247,
+    "totalTokens": 949
+  }
+}

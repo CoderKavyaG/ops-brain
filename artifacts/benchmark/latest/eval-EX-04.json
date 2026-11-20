@@ -1,0 +1,36 @@
+{
+  "exampleResult": {
+    "exampleId": "EX-04",
+    "description": "Hinglish backend integration commitment",
+    "tags": [
+      "hinglish",
+      "payment-infra"
+    ],
+    "passed": true,
+    "expectedTasksCount": 1,
+    "extractedTasksCount": 1,
+    "matchedTasksCount": 1,
+    "errors": []
+  },
+  "truePositives": 1,
+  "falsePositives": 0,
+  "falseNegatives": 0,
+  "ownerCorrect": 1,
+  "ownerCovered": 1,
+  "dateCorrect": 1,
+  "dateCovered": 1,
+  "projectCorrect": 1,
+  "projectCovered": 1,
+  "expectedUnassignedOwnerCount": 0,
+  "unsupportedOwnerCount": 0,
+  "expectedUnsetDateCount": 0,
+  "unsupportedDateCount": 0,
+  "evidenceCorrect": 1,
+  "ambiguityCorrect": 1,
+  "correctlyFlaggedAmbiguityCount": 0,
+  "missedAmbiguityCount": 0,
+  "incorrectlyFlaggedAmbiguityCount": 0,
+  "expectedDepsCount": 0,
+  "extractedDepsCount": 0,
+  "matchedDepsCount": 0
+}

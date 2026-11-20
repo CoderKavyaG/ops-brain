@@ -1,0 +1,47 @@
+{
+  "exampleId": "EX-16",
+  "meetingId": "m-16",
+  "model": "baidu/ernie-5.5-flash-preview:free",
+  "timestamp": "2026-11-20T01:02:34.791Z",
+  "rawModelOutput": "{\n  \"tasks\": [\n    {\n      \"tempId\": \"T1\",\n      \"title\": \"Run the database migrations\",\n      \"description\": null,\n      \"rawOwner\": \"Aman\",\n      \"rawDueDate\": \"2026-11-25\",\n      \"rawProject\": null,\n      \"rawDependencies\": [],\n      \"evidenceQuote\": \"Aman will run the database migrations by 2026-11-25.\",\n      \"confidence\": \"HIGH\"\n    },\n    {\n      \"tempId\": \"T2\",\n      \"title\": \"Deploy the backend API\",\n      \"description\": null,\n      \"rawOwner\": \"Vikram\",\n      \"rawDueDate\": \"2026-11-26\",\n      \"rawProject\": null,\n      \"rawDependencies\": [\n        {\n          \"taskReference\": \"T1\",\n          \"relationshipType\": \"DEPENDS_ON\",\n          \"evidenceQuote\": \"Vikram will deploy the backend API by 2026-11-26, which depends on database migrations.\"\n        }\n      ],\n      \"evidenceQuote\": \"Vikram will deploy the backend API by 2026-11-26, which depends on database migrations.\",\n      \"confidence\": \"HIGH\"\n    }\n  ]\n}",
+  "parsedResult": {
+    "tasks": [
+      {
+        "tempId": "T1",
+        "title": "Run the database migrations",
+        "description": "",
+        "rawOwner": "Aman",
+        "rawDueDate": "2026-11-25",
+        "rawProject": null,
+        "rawDependencies": [],
+        "evidenceQuote": "Aman will run the database migrations by 2026-11-25.",
+        "confidence": "HIGH"
+      },
+      {
+        "tempId": "T2",
+        "title": "Deploy the backend API",
+        "description": "",
+        "rawOwner": "Vikram",
+        "rawDueDate": "2026-11-26",
+        "rawProject": null,
+        "rawDependencies": [
+          {
+            "taskReference": "T1",
+            "relationshipType": "DEPENDS_ON",
+            "evidenceQuote": "Vikram will deploy the backend API by 2026-11-26, which depends on database migrations."
+          }
+        ],
+        "evidenceQuote": "Vikram will deploy the backend API by 2026-11-26, which depends on database migrations.",
+        "confidence": "HIGH"
+      }
+    ]
+  },
+  "telemetry": {
+    "model": "baidu/ernie-5.5-flash-preview:free",
+    "durationMs": 2022,
+    "status": 200,
+    "promptTokens": 732,
+    "completionTokens": 554,
+    "totalTokens": 1286
+  }
+}

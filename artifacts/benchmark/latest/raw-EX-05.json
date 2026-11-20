@@ -1,0 +1,30 @@
+{
+  "exampleId": "EX-05",
+  "meetingId": "m-05",
+  "model": "baidu/ernie-5.5-flash-preview:free",
+  "timestamp": "2026-11-20T01:08:21.070Z",
+  "rawModelOutput": "{\n  \"tasks\": [\n    {\n      \"tempId\": \"T1\",\n      \"title\": \"Complete packaging box design\",\n      \"description\": \"Nirav will complete the packaging box design.\",\n      \"rawOwner\": \"Nirav\",\n      \"rawDueDate\": \"tomorrow\",\n      \"rawProject\": null,\n      \"rawDependencies\": [],\n      \"evidenceQuote\": \"Nirav will complete packaging box design tomorrow.\",\n      \"confidence\": \"HIGH\"\n    }\n  ]\n}",
+  "parsedResult": {
+    "tasks": [
+      {
+        "tempId": "T1",
+        "title": "Complete packaging box design",
+        "description": "Nirav will complete the packaging box design.",
+        "rawOwner": "Nirav",
+        "rawDueDate": "tomorrow",
+        "rawProject": null,
+        "rawDependencies": [],
+        "evidenceQuote": "Nirav will complete packaging box design tomorrow.",
+        "confidence": "HIGH"
+      }
+    ]
+  },
+  "telemetry": {
+    "model": "baidu/ernie-5.5-flash-preview:free",
+    "durationMs": 1962,
+    "status": 200,
+    "promptTokens": 701,
+    "completionTokens": 223,
+    "totalTokens": 924
+  }
+}

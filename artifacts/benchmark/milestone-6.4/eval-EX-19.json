@@ -1,0 +1,35 @@
+{
+  "exampleResult": {
+    "exampleId": "EX-19",
+    "description": "Two distinct independent tasks with no dependencies",
+    "tags": [
+      "independent-tasks"
+    ],
+    "passed": true,
+    "expectedTasksCount": 2,
+    "extractedTasksCount": 2,
+    "matchedTasksCount": 2,
+    "errors": []
+  },
+  "truePositives": 2,
+  "falsePositives": 0,
+  "falseNegatives": 0,
+  "ownerCorrect": 2,
+  "ownerCovered": 2,
+  "dateCorrect": 2,
+  "dateCovered": 2,
+  "projectCorrect": 2,
+  "projectCovered": 2,
+  "expectedUnassignedOwnerCount": 0,
+  "unsupportedOwnerCount": 0,
+  "expectedUnsetDateCount": 0,
+  "unsupportedDateCount": 0,
+  "evidenceCorrect": 2,
+  "ambiguityCorrect": 2,
+  "correctlyFlaggedAmbiguityCount": 0,
+  "missedAmbiguityCount": 0,
+  "incorrectlyFlaggedAmbiguityCount": 0,
+  "expectedDepsCount": 0,
+  "extractedDepsCount": 0,
+  "matchedDepsCount": 0
+}

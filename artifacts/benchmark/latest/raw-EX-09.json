@@ -1,0 +1,30 @@
+{
+  "exampleId": "EX-09",
+  "meetingId": "m-09",
+  "model": "baidu/ernie-5.5-flash-preview:free",
+  "timestamp": "2026-11-20T01:08:58.331Z",
+  "rawModelOutput": "{\n  \"tasks\": [\n    {\n      \"tempId\": \"T1\",\n      \"title\": \"Perform vulnerability scan\",\n      \"description\": \"CyberConsultant LLC will perform the vulnerability scan.\",\n      \"rawOwner\": \"CyberConsultant LLC\",\n      \"rawDueDate\": \"2026-12-01\",\n      \"rawProject\": null,\n      \"rawDependencies\": [],\n      \"evidenceQuote\": \"CyberConsultant LLC will perform the vulnerability scan by 2026-12-01.\",\n      \"confidence\": \"HIGH\"\n    }\n  ]\n}",
+  "parsedResult": {
+    "tasks": [
+      {
+        "tempId": "T1",
+        "title": "Perform vulnerability scan",
+        "description": "CyberConsultant LLC will perform the vulnerability scan.",
+        "rawOwner": "CyberConsultant LLC",
+        "rawDueDate": "2026-12-01",
+        "rawProject": null,
+        "rawDependencies": [],
+        "evidenceQuote": "CyberConsultant LLC will perform the vulnerability scan by 2026-12-01.",
+        "confidence": "HIGH"
+      }
+    ]
+  },
+  "telemetry": {
+    "model": "baidu/ernie-5.5-flash-preview:free",
+    "durationMs": 1673,
+    "status": 200,
+    "promptTokens": 703,
+    "completionTokens": 232,
+    "totalTokens": 935
+  }
+}

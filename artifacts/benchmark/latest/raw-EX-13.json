@@ -1,0 +1,18 @@
+{
+  "exampleId": "EX-13",
+  "meetingId": "m-13",
+  "model": "baidu/ernie-5.5-flash-preview:free",
+  "timestamp": "2026-11-20T01:09:29.049Z",
+  "rawModelOutput": "{\"tasks\": []}",
+  "parsedResult": {
+    "tasks": []
+  },
+  "telemetry": {
+    "model": "baidu/ernie-5.5-flash-preview:free",
+    "durationMs": 1458,
+    "status": 200,
+    "promptTokens": 704,
+    "completionTokens": 60,
+    "totalTokens": 764
+  }
+}

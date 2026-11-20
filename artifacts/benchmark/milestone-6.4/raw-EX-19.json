@@ -1,0 +1,43 @@
+{
+  "exampleId": "EX-19",
+  "meetingId": "m-19",
+  "model": "baidu/ernie-5.5-flash-preview:free",
+  "timestamp": "2026-11-20T01:35:03.045Z",
+  "rawModelOutput": "{\n  \"tasks\": [\n    {\n      \"tempId\": \"T1\",\n      \"title\": \"Write marketing email\",\n      \"description\": null,\n      \"rawOwner\": \"Priya\",\n      \"rawDueDate\": \"2026-11-25\",\n      \"rawProject\": null,\n      \"rawDependencies\": [],\n      \"isConditional\": false,\n      \"evidenceQuote\": \"Priya will write marketing email by 2026-11-25.\",\n      \"confidence\": \"HIGH\"\n    },\n    {\n      \"tempId\": \"T2\",\n      \"title\": \"Upgrade server memory\",\n      \"description\": null,\n      \"rawOwner\": \"Aman\",\n      \"rawDueDate\": \"2026-11-26\",\n      \"rawProject\": null,\n      \"rawDependencies\": [],\n      \"isConditional\": false,\n      \"evidenceQuote\": \"Aman will upgrade server memory by 2026-11-26.\",\n      \"confidence\": \"HIGH\"\n    }\n  ]\n}",
+  "parsedResult": {
+    "tasks": [
+      {
+        "tempId": "T1",
+        "title": "Write marketing email",
+        "description": "",
+        "rawOwner": "Priya",
+        "rawDueDate": "2026-11-25",
+        "rawProject": null,
+        "rawDependencies": [],
+        "evidenceQuote": "Priya will write marketing email by 2026-11-25.",
+        "confidence": "HIGH",
+        "isConditional": false
+      },
+      {
+        "tempId": "T2",
+        "title": "Upgrade server memory",
+        "description": "",
+        "rawOwner": "Aman",
+        "rawDueDate": "2026-11-26",
+        "rawProject": null,
+        "rawDependencies": [],
+        "evidenceQuote": "Aman will upgrade server memory by 2026-11-26.",
+        "confidence": "HIGH",
+        "isConditional": false
+      }
+    ]
+  },
+  "telemetry": {
+    "model": "baidu/ernie-5.5-flash-preview:free",
+    "durationMs": 2565,
+    "status": 200,
+    "promptTokens": 844,
+    "completionTokens": 425,
+    "totalTokens": 1269
+  }
+}

@@ -1,0 +1,30 @@
+{
+  "exampleId": "EX-10",
+  "meetingId": "m-10",
+  "model": "baidu/ernie-5.5-flash-preview:free",
+  "timestamp": "2026-11-20T01:09:06.113Z",
+  "rawModelOutput": "{\n  \"tasks\": [\n    {\n      \"tempId\": \"T1\",\n      \"title\": \"Optimize the database indexes\",\n      \"description\": null,\n      \"rawOwner\": \"Aman\",\n      \"rawDueDate\": \"soon\",\n      \"rawProject\": null,\n      \"rawDependencies\": [],\n      \"evidenceQuote\": \"Aman will optimize the database indexes soon.\",\n      \"confidence\": \"HIGH\"\n    }\n  ]\n}",
+  "parsedResult": {
+    "tasks": [
+      {
+        "tempId": "T1",
+        "title": "Optimize the database indexes",
+        "description": "",
+        "rawOwner": "Aman",
+        "rawDueDate": "soon",
+        "rawProject": null,
+        "rawDependencies": [],
+        "evidenceQuote": "Aman will optimize the database indexes soon.",
+        "confidence": "HIGH"
+      }
+    ]
+  },
+  "telemetry": {
+    "model": "baidu/ernie-5.5-flash-preview:free",
+    "durationMs": 1763,
+    "status": 200,
+    "promptTokens": 696,
+    "completionTokens": 185,
+    "totalTokens": 881
+  }
+}

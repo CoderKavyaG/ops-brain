@@ -1,0 +1,5 @@
+{
+  "exampleId": "EX-07",
+  "category": "RATE_LIMIT_ERROR",
+  "message": "OpenRouter rate limit exceeded (HTTP 429): OpenRouter: Provider returned error"
+}

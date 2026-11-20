@@ -1,0 +1,30 @@
+{
+  "exampleId": "EX-02",
+  "meetingId": "m-02",
+  "model": "baidu/ernie-5.5-flash-preview:free",
+  "timestamp": "2026-11-20T01:07:57.331Z",
+  "rawModelOutput": "{\n  \"tasks\": [\n    {\n      \"tempId\": \"T1\",\n      \"title\": \"Fix the API authentication bug\",\n      \"description\": null,\n      \"rawOwner\": \"Aman\",\n      \"rawDueDate\": \"tomorrow\",\n      \"rawProject\": null,\n      \"rawDependencies\": [],\n      \"evidenceQuote\": \"Aman will fix the API authentication bug tomorrow.\",\n      \"confidence\": \"HIGH\"\n    }\n  ]\n}",
+  "parsedResult": {
+    "tasks": [
+      {
+        "tempId": "T1",
+        "title": "Fix the API authentication bug",
+        "description": "",
+        "rawOwner": "Aman",
+        "rawDueDate": "tomorrow",
+        "rawProject": null,
+        "rawDependencies": [],
+        "evidenceQuote": "Aman will fix the API authentication bug tomorrow.",
+        "confidence": "HIGH"
+      }
+    ]
+  },
+  "telemetry": {
+    "model": "baidu/ernie-5.5-flash-preview:free",
+    "durationMs": 1521,
+    "status": 200,
+    "promptTokens": 698,
+    "completionTokens": 170,
+    "totalTokens": 868
+  }
+}

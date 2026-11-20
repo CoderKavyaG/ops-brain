@@ -1,0 +1,36 @@
+{
+  "exampleResult": {
+    "exampleId": "EX-10",
+    "description": "Task with vague date expression 'soon'",
+    "tags": [
+      "vague-date",
+      "ambiguous-date"
+    ],
+    "passed": true,
+    "expectedTasksCount": 1,
+    "extractedTasksCount": 1,
+    "matchedTasksCount": 1,
+    "errors": []
+  },
+  "truePositives": 1,
+  "falsePositives": 0,
+  "falseNegatives": 0,
+  "ownerCorrect": 1,
+  "ownerCovered": 1,
+  "dateCorrect": 1,
+  "dateCovered": 0,
+  "projectCorrect": 1,
+  "projectCovered": 1,
+  "expectedUnassignedOwnerCount": 0,
+  "unsupportedOwnerCount": 0,
+  "expectedUnsetDateCount": 0,
+  "unsupportedDateCount": 0,
+  "evidenceCorrect": 1,
+  "ambiguityCorrect": 1,
+  "correctlyFlaggedAmbiguityCount": 1,
+  "missedAmbiguityCount": 0,
+  "incorrectlyFlaggedAmbiguityCount": 0,
+  "expectedDepsCount": 0,
+  "extractedDepsCount": 0,
+  "matchedDepsCount": 0
+}

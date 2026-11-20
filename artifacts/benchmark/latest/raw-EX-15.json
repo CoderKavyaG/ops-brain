@@ -1,0 +1,36 @@
+{
+  "exampleId": "EX-15",
+  "meetingId": "m-15",
+  "model": "baidu/ernie-5.5-flash-preview:free",
+  "timestamp": "2026-11-20T01:09:45.025Z",
+  "rawModelOutput": "{\n  \"tasks\": [\n    {\n      \"tempId\": \"T1\",\n      \"title\": \"Set up the staging sandbox environment\",\n      \"description\": \"Conditional on the client signing the contract; Vikram is committed to provisioning the staging sandbox environment once the contract is executed.\",\n      \"rawOwner\": \"Vikram\",\n      \"rawDueDate\": null,\n      \"rawProject\": null,\n      \"rawDependencies\": [\n        {\n          \"taskReference\": \"Client signs the contract\",\n          \"relationshipType\": \"DEPENDS_ON\",\n          \"evidenceQuote\": \"If the client signs the contract, Vikram will set up the staging sandbox environment.\"\n        }\n      ],\n      \"evidenceQuote\": \"If the client signs the contract, Vikram will set up the staging sandbox environment.\",\n      \"confidence\": \"MEDIUM\"\n    }\n  ]\n}",
+  "parsedResult": {
+    "tasks": [
+      {
+        "tempId": "T1",
+        "title": "Set up the staging sandbox environment",
+        "description": "Conditional on the client signing the contract; Vikram is committed to provisioning the staging sandbox environment once the contract is executed.",
+        "rawOwner": "Vikram",
+        "rawDueDate": null,
+        "rawProject": null,
+        "rawDependencies": [
+          {
+            "taskReference": "Client signs the contract",
+            "relationshipType": "DEPENDS_ON",
+            "evidenceQuote": "If the client signs the contract, Vikram will set up the staging sandbox environment."
+          }
+        ],
+        "evidenceQuote": "If the client signs the contract, Vikram will set up the staging sandbox environment.",
+        "confidence": "MEDIUM"
+      }
+    ]
+  },
+  "telemetry": {
+    "model": "baidu/ernie-5.5-flash-preview:free",
+    "durationMs": 2589,
+    "status": 200,
+    "promptTokens": 704,
+    "completionTokens": 426,
+    "totalTokens": 1130
+  }
+}

@@ -1,0 +1,30 @@
+{
+  "exampleId": "EX-01",
+  "meetingId": "m-01",
+  "model": "baidu/ernie-5.5-flash-preview:free",
+  "timestamp": "2026-11-20T01:07:49.742Z",
+  "rawModelOutput": "{\n  \"tasks\": [\n    {\n      \"tempId\": \"T1\",\n      \"title\": \"Write and publish the customer newsletter\",\n      \"description\": \"Priya committed to writing and publishing the customer newsletter in support of the brand expansion project.\",\n      \"rawOwner\": \"Priya\",\n      \"rawDueDate\": \"by Nov 25, 2026\",\n      \"rawProject\": \"brand expansion project\",\n      \"rawDependencies\": [],\n      \"evidenceQuote\": \"Priya will write and publish the customer newsletter by Nov 25, 2026 for the brand expansion project.\",\n      \"confidence\": \"HIGH\"\n    }\n  ]\n}",
+  "parsedResult": {
+    "tasks": [
+      {
+        "tempId": "T1",
+        "title": "Write and publish the customer newsletter",
+        "description": "Priya committed to writing and publishing the customer newsletter in support of the brand expansion project.",
+        "rawOwner": "Priya",
+        "rawDueDate": "by Nov 25, 2026",
+        "rawProject": "brand expansion project",
+        "rawDependencies": [],
+        "evidenceQuote": "Priya will write and publish the customer newsletter by Nov 25, 2026 for the brand expansion project.",
+        "confidence": "HIGH"
+      }
+    ]
+  },
+  "telemetry": {
+    "model": "baidu/ernie-5.5-flash-preview:free",
+    "durationMs": 2085,
+    "status": 200,
+    "promptTokens": 712,
+    "completionTokens": 188,
+    "totalTokens": 900
+  }
+}

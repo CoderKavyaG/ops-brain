@@ -1,0 +1,30 @@
+{
+  "exampleId": "EX-07",
+  "meetingId": "m-07",
+  "model": "baidu/ernie-5.5-flash-preview:free",
+  "timestamp": "2026-11-20T01:08:42.753Z",
+  "rawModelOutput": "{\n  \"tasks\": [\n    {\n      \"tempId\": \"T1\",\n      \"title\": \"Reach brand expansion milestone\",\n      \"description\": \"The team agreed to reach the brand expansion milestone by 2026-12-15.\",\n      \"rawOwner\": null,\n      \"rawDueDate\": \"by 2026-12-15\",\n      \"rawProject\": \"brand expansion\",\n      \"rawDependencies\": [],\n      \"evidenceQuote\": \"The team agreed the brand expansion milestone will be reached by 2026-12-15.\",\n      \"confidence\": \"MEDIUM\"\n    }\n  ]\n}",
+  "parsedResult": {
+    "tasks": [
+      {
+        "tempId": "T1",
+        "title": "Reach brand expansion milestone",
+        "description": "The team agreed to reach the brand expansion milestone by 2026-12-15.",
+        "rawOwner": null,
+        "rawDueDate": "by 2026-12-15",
+        "rawProject": "brand expansion",
+        "rawDependencies": [],
+        "evidenceQuote": "The team agreed the brand expansion milestone will be reached by 2026-12-15.",
+        "confidence": "MEDIUM"
+      }
+    ]
+  },
+  "telemetry": {
+    "model": "baidu/ernie-5.5-flash-preview:free",
+    "durationMs": 3388,
+    "status": 200,
+    "promptTokens": 706,
+    "completionTokens": 1016,
+    "totalTokens": 1722
+  }
+}

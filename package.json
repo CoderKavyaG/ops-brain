@@ -1,0 +1,20 @@
+{
+  "name": "ops-brain",
+  "version": "0.1.0",
+  "description": "Meeting-to-task extraction and validation engine",
+  "type": "module",
+  "scripts": {
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "benchmark": "vitest run tests/benchmark/live-benchmark.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.9",
+    "typescript": "^5.8.2",
+    "vitest": "^3.0.8"
+  }
+}

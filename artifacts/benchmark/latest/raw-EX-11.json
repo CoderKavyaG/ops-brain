@@ -1,0 +1,30 @@
+{
+  "exampleId": "EX-11",
+  "meetingId": "m-11",
+  "model": "baidu/ernie-5.5-flash-preview:free",
+  "timestamp": "2026-11-20T01:09:13.956Z",
+  "rawModelOutput": "{\n  \"tasks\": [\n    {\n      \"tempId\": \"T1\",\n      \"title\": \"Upgrade Docker containers\",\n      \"description\": \"Vikram will upgrade the Docker containers.\",\n      \"rawOwner\": \"Vikram\",\n      \"rawDueDate\": \"sometime next week\",\n      \"rawProject\": null,\n      \"rawDependencies\": [],\n      \"evidenceQuote\": \"Vikram will upgrade docker containers sometime next week.\",\n      \"confidence\": \"HIGH\"\n    }\n  ]\n}",
+  "parsedResult": {
+    "tasks": [
+      {
+        "tempId": "T1",
+        "title": "Upgrade Docker containers",
+        "description": "Vikram will upgrade the Docker containers.",
+        "rawOwner": "Vikram",
+        "rawDueDate": "sometime next week",
+        "rawProject": null,
+        "rawDependencies": [],
+        "evidenceQuote": "Vikram will upgrade docker containers sometime next week.",
+        "confidence": "HIGH"
+      }
+    ]
+  },
+  "telemetry": {
+    "model": "baidu/ernie-5.5-flash-preview:free",
+    "durationMs": 1836,
+    "status": 200,
+    "promptTokens": 700,
+    "completionTokens": 207,
+    "totalTokens": 907
+  }
+}

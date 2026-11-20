@@ -1,0 +1,48 @@
+{
+  "exampleResult": {
+    "exampleId": "EX-01",
+    "description": "Standard English explicit commitment with calendar date",
+    "tags": [
+      "english",
+      "explicit-commitment",
+      "exact-owner"
+    ],
+    "passed": false,
+    "expectedTasksCount": 1,
+    "extractedTasksCount": 1,
+    "matchedTasksCount": 1,
+    "errors": [
+      {
+        "type": "WRONG_DATE",
+        "message": "Expected date '2026-11-25', got 'AMBIGUOUS'",
+        "taskTitle": "Write and publish the customer newsletter"
+      },
+      {
+        "type": "WRONG_PROJECT",
+        "message": "Expected project 'proj-d2c-growth', got 'UNRESOLVED'",
+        "taskTitle": "Write and publish the customer newsletter"
+      }
+    ]
+  },
+  "truePositives": 1,
+  "falsePositives": 0,
+  "falseNegatives": 0,
+  "ownerCorrect": 1,
+  "ownerCovered": 1,
+  "dateCorrect": 0,
+  "dateCovered": 0,
+  "projectCorrect": 0,
+  "projectCovered": 0,
+  "expectedUnassignedOwnerCount": 0,
+  "unsupportedOwnerCount": 0,
+  "expectedUnsetDateCount": 0,
+  "unsupportedDateCount": 0,
+  "evidenceCorrect": 1,
+  "ambiguityCorrect": 0,
+  "correctlyFlaggedAmbiguityCount": 0,
+  "missedAmbiguityCount": 0,
+  "incorrectlyFlaggedAmbiguityCount": 1,
+  "expectedDepsCount": 0,
+  "extractedDepsCount": 0,
+  "matchedDepsCount": 0
+}
