@@ -3,6 +3,15 @@ import type {
   NotificationResult,
   NotificationService,
 } from "./types.js";
+import {
+  type ISlackApiClient,
+  SlackApiClient,
+  SlackApiError,
+} from "./slack-client.js";
+import {
+  type SlackUserMappingProvider,
+  StaticSlackUserMappingProvider,
+} from "./slack-user-mapping.js";
 
 /**
  * Deterministic console notification adapter for local testing, demo CLI, and observability.
@@ -71,22 +80,54 @@ export class ConsoleNotificationAdapter implements NotificationService {
   }
 }
 
+export interface SlackNotificationAdapterConfig {
+  botToken?: string;
+  defaultChannel?: string;
+  isEnabled?: boolean;
+  slackClient?: ISlackApiClient;
+  userMappingProvider?: SlackUserMappingProvider;
+}
+
 /**
- * Slack Notification Adapter interface / stub for future Slack integration.
- * Discloses that Slack is not yet configured and never claims fake message delivery.
+ * Production-ready outbound Slack Notification Adapter.
+ *
+ * Dispatches Block Kit formatted direct messages to task assignees via Slack Web API
+ * once tasks are activated.
+ *
+ * Invariants:
+ * - Fails closed if Slack is not configured or disabled (never reports fake success).
+ * - Requires resolved Notion teammate ID.
+ * - Resolves Slack user ID strictly via SlackUserMappingProvider (never fuzzy-matches).
+ * - Opens a direct message conversation via conversations.open.
+ * - Dispatches message via chat.postMessage with Block Kit layout and fallback text.
+ * - Enforces intra-process deduplication to prevent accidental double-posting.
+ * - Clearly documents that API acceptance does not guarantee human read receipt.
+ * - Never leaks bot tokens or credentials in logs or errors.
  */
 export class SlackNotificationAdapter implements NotificationService {
-  constructor(
-    private readonly config: {
-      botToken?: string;
-      defaultChannel?: string;
-      isEnabled?: boolean;
-    } = {}
-  ) {}
+  private readonly config: SlackNotificationAdapterConfig;
+  private readonly slackClient: ISlackApiClient | null;
+  private readonly userMappingProvider: SlackUserMappingProvider;
+  private readonly sentTaskIds = new Set<string>();
+
+  constructor(config: SlackNotificationAdapterConfig = {}) {
+    this.config = config;
+    this.userMappingProvider =
+      config.userMappingProvider ?? new StaticSlackUserMappingProvider({});
+
+    if (config.slackClient) {
+      this.slackClient = config.slackClient;
+    } else if (config.botToken && config.botToken.trim() !== "") {
+      this.slackClient = new SlackApiClient({ botToken: config.botToken });
+    } else {
+      this.slackClient = null;
+    }
+  }
 
   async sendTaskNotification(payload: TaskNotificationPayload): Promise<NotificationResult> {
     const deliveredAt = new Date().toISOString();
 
+    // 1. Validate assignee presence
     if (!payload.assignedTeammateId) {
       return {
         success: false,
@@ -100,7 +141,8 @@ export class SlackNotificationAdapter implements NotificationService {
 
     const recipient = payload.assignedTeammateName ?? payload.assignedTeammateId;
 
-    if (!this.config.isEnabled || !this.config.botToken) {
+    // 2. Validate configuration
+    if (!this.config.isEnabled || !this.slackClient) {
       return {
         success: false,
         channel: "SLACK",
@@ -111,14 +153,85 @@ export class SlackNotificationAdapter implements NotificationService {
       };
     }
 
-    // In a future milestone when Slack credentials are provided, live WebClient calls will land here
-    return {
-      success: false,
-      channel: "SLACK",
-      recipient,
-      deliveredAt,
-      statusMessage: "Slack integration stub pending workspace credential authorization.",
-    };
+    // 3. Intra-process idempotency check
+    if (this.sentTaskIds.has(payload.taskId)) {
+      return {
+        success: true,
+        channel: "SLACK",
+        recipient,
+        deliveredAt,
+        statusMessage: `Notification for task ${payload.taskId} was already sent in this process; duplicate suppressed.`,
+      };
+    }
+
+    // 4. Resolve Slack user ID
+    let slackUserId: string | null = null;
+    try {
+      slackUserId = await this.userMappingProvider.resolveSlackUserId(
+        payload.assignedTeammateId
+      );
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        success: false,
+        channel: "SLACK",
+        recipient,
+        deliveredAt,
+        statusMessage: `Error resolving Slack recipient for Notion teammate ID '${payload.assignedTeammateId}': ${msg}`,
+        error: `MAPPING_RESOLUTION_ERROR: ${msg}`,
+      };
+    }
+
+    if (!slackUserId) {
+      return {
+        success: false,
+        channel: "SLACK",
+        recipient,
+        deliveredAt,
+        statusMessage: `No Slack user mapping found for Notion teammate ID '${payload.assignedTeammateId}'.`,
+        error: `UNMAPPED_SLACK_USER: Teammate '${recipient}' has no mapped Slack user ID.`,
+      };
+    }
+
+    // 5. Open DM and post message
+    try {
+      const channelId = await this.slackClient.openConversation(slackUserId);
+
+      const message = this.buildTaskMessage(payload, recipient, slackUserId);
+      const postResult = await this.slackClient.postMessage(channelId, message);
+
+      // Record dispatch
+      this.sentTaskIds.add(payload.taskId);
+
+      return {
+        success: true,
+        channel: "SLACK",
+        recipient: `${recipient} (${slackUserId})`,
+        deliveredAt,
+        statusMessage: `Slack notification accepted by Slack API for delivery to channel ${postResult.channel} (ts: ${postResult.ts}). Note: This confirms Slack API receipt, not human read confirmation.`,
+      };
+    } catch (err: unknown) {
+      if (err instanceof SlackApiError) {
+        return {
+          success: false,
+          channel: "SLACK",
+          recipient: `${recipient} (${slackUserId})`,
+          deliveredAt,
+          statusMessage: `Slack API error during notification dispatch: ${err.message}`,
+          error: `${err.slackErrorCode}: ${err.message}`,
+        };
+      }
+
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        success: false,
+        channel: "SLACK",
+        recipient: `${recipient} (${slackUserId})`,
+        deliveredAt,
+        statusMessage: `Unexpected error during Slack notification dispatch: ${msg}`,
+        error: `DISPATCH_FAILED: ${msg}`,
+      };
+    }
   }
 
   async sendBatchNotifications(payloads: TaskNotificationPayload[]): Promise<NotificationResult[]> {
@@ -128,6 +241,84 @@ export class SlackNotificationAdapter implements NotificationService {
     }
     return results;
   }
+
+  clearDeduplicationCache(): void {
+    this.sentTaskIds.clear();
+  }
+
+  private buildTaskMessage(
+    payload: TaskNotificationPayload,
+    recipientName: string,
+    slackUserId: string
+  ): { text: string; blocks: Array<Record<string, unknown>> } {
+    const projectDisplay = payload.projectName ?? payload.projectId ?? "None";
+    const dateDisplay = payload.dueDate ?? "No deadline set";
+    const fallbackText = `🎯 New Task Activated: ${payload.title} (Due: ${dateDisplay}) - Assigned to <@${slackUserId}>`;
+
+    const blocks: Array<Record<string, unknown>> = [
+      {
+        type: "header",
+        text: {
+          type: "plain_text",
+          text: "🎯 New Task Activated",
+          emoji: true,
+        },
+      },
+      {
+        type: "section",
+        text: {
+          type: "mrkdwn",
+          text: `*<${payload.notionPageUrl}|${escapeSlackMrkdwn(payload.title)}>*\nYou have been assigned a new task in Ops Brain:`,
+        },
+      },
+      {
+        type: "section",
+        fields: [
+          {
+            type: "mrkdwn",
+            text: `*Assignee:*\n<@${slackUserId}> (${escapeSlackMrkdwn(recipientName)})`,
+          },
+          {
+            type: "mrkdwn",
+            text: `*Due Date:*\n${escapeSlackMrkdwn(dateDisplay)}`,
+          },
+          {
+            type: "mrkdwn",
+            text: `*Project:*\n${escapeSlackMrkdwn(projectDisplay)}`,
+          },
+          {
+            type: "mrkdwn",
+            text: `*Proposal Version:*\nv${payload.proposalVersion}`,
+          },
+        ],
+      },
+      {
+        type: "section",
+        text: {
+          type: "mrkdwn",
+          text: `*Evidence Quote:*\n> "${escapeSlackMrkdwn(payload.evidenceQuote)}"`,
+        },
+      },
+      {
+        type: "context",
+        elements: [
+          {
+            type: "mrkdwn",
+            text: `Task ID: \`${payload.taskId}\` | Meeting ID: \`${payload.meetingId}\` | Ops Brain Automated Notification`,
+          },
+        ],
+      },
+    ];
+
+    return { text: fallbackText, blocks };
+  }
+}
+
+function escapeSlackMrkdwn(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
 }
 
 /**

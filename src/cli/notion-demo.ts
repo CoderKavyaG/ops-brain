@@ -255,6 +255,35 @@ Troubleshooting:
     return match?.id;
   };
 
+  // Discover workspace projects to resolve Notion project relation properties
+  let workspaceProjects: Array<{ id: string; name?: string }> = [];
+  try {
+    const searchProjects = await client.search({ query: "Holiday Launch" });
+    workspaceProjects = searchProjects.results
+      .filter((p: any) => p.object === "page" && (p.properties?.["Project Name"] || p.properties?.Name))
+      .map((p: any) => {
+        const titleProp = p.properties?.["Project Name"] || p.properties?.Name;
+        return {
+          id: p.id,
+          name: titleProp?.title?.[0]?.plain_text || "",
+        };
+      });
+  } catch {
+    // Non-fatal
+  }
+
+  const resolveNotionProjectId = (projectId: string): string | undefined => {
+    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(projectId)) {
+      return projectId;
+    }
+    const cleanTarget = projectId.toLowerCase().replace(/[^a-z0-9]/g, "");
+    const match = workspaceProjects.find((p) => {
+      const cleanName = (p.name || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+      return cleanName && (cleanName === cleanTarget || cleanTarget.includes(cleanName) || cleanName.includes(cleanTarget));
+    });
+    return match?.id;
+  };
+
   // If verify-only flag was provided or no meeting page ID was given, finish here
   if (verifyOnly || !meetingPageId) {
     console.log("--------------------------------------------------------------------------------");
@@ -364,6 +393,7 @@ Troubleshooting:
   const taskWriter = new NotionTaskWriter({
     client,
     resolveNotionUserId,
+    resolveNotionProjectId,
   });
 
   const batchWrite = await taskWriter.writeProposalBatch({
