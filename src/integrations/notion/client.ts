@@ -178,6 +178,28 @@ export class NotionApiClient {
   }
 
   /**
+   * Queries pages in a database (API 2022-06-28 legacy database query endpoint).
+   */
+  async queryDatabase(
+    databaseId: string,
+    payload: Record<string, unknown> = {}
+  ): Promise<{ results: NotionPageResponse[]; has_more: boolean; next_cursor: string | null }> {
+    const cleanId = databaseId.replace(/-/g, "");
+    const url = `${this.baseUrl}/databases/${cleanId}/query`;
+    return this.request<{
+      results: NotionPageResponse[];
+      has_more: boolean;
+      next_cursor: string | null;
+    }>(url, {
+      method: "POST",
+      headers: {
+        "Notion-Version": NOTION_LEGACY_API_VERSION,
+      },
+      body: JSON.stringify(payload),
+    });
+  }
+
+  /**
    * Searches pages and databases accessible to the integration (POST /v1/search).
    */
   async search(payload: {

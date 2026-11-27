@@ -10,6 +10,15 @@
     "demo": "tsx src/cli/demo.ts",
     "notion:demo": "tsx src/cli/notion-demo.ts",
     "ops:brief": "tsx src/cli/ops-brief.ts",
+    "audit:verify": "tsx src/cli/audit-verify.ts",
+    "ingestion:status": "tsx src/cli/ingestion-status.ts",
+    "ops:memory": "tsx src/cli/ops-memory.ts",
+    "ops:risk": "tsx src/cli/ops-risk.ts",
+    "ops:notify": "tsx src/cli/ops-notify.ts",
+    "ops:actions": "tsx src/cli/ops-actions.ts",
+    "ops:background": "tsx src/cli/ops-background.ts",
+    "ops:slack": "tsx src/cli/ops-slack.ts",
+    "demo:notion-sync": "tsx src/cli/notion-sync-demo.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

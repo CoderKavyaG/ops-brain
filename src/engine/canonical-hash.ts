@@ -134,3 +134,20 @@ export function computeCanonicalProposalHash(
   const canonicalString = deterministicStringify(payload);
   return crypto.createHash("sha256").update(canonicalString).digest("hex");
 }
+
+/**
+ * Validates whether a proposal's computed canonical hash matches the expected hash.
+ * Returns true if identical, false if content has been modified or mismatched.
+ */
+export function verifyProposalHash(
+  proposal: TaskProposal,
+  source: CanonicalSourceMetadata,
+  expectedHash: string
+): boolean {
+  if (!expectedHash || typeof expectedHash !== "string") {
+    return false;
+  }
+  const actualHash = computeCanonicalProposalHash(proposal, source);
+  return actualHash === expectedHash.trim();
+}
+

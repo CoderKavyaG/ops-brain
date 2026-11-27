@@ -14,6 +14,9 @@ import type {
   ParsedBlockContent,
 } from "./types.js";
 
+import type { StorageEngine } from "../../storage/database.js";
+import { IngestionRegistry } from "../../storage/ingestion-registry.js";
+
 const MIN_CONTENT_CHAR_THRESHOLD = 30;
 
 const PLACEHOLDER_PATTERNS = [
@@ -30,6 +33,8 @@ export interface IngesterOptions {
   parser?: NotionBlockParser;
   propertyMapping?: NotionMeetingsPropertyMapping;
   minContentLength?: number;
+  storage?: StorageEngine;
+  registry?: IngestionRegistry;
 }
 
 /**
@@ -45,6 +50,7 @@ export class NotionMeetingIngester {
   private readonly parser: NotionBlockParser;
   private readonly mapping: NotionMeetingsPropertyMapping;
   private readonly minContentLength: number;
+  private readonly registry: IngestionRegistry | null;
   private readonly cache = new Map<string, NotionIngestionResult>();
 
   constructor(options: IngesterOptions) {
@@ -52,6 +58,14 @@ export class NotionMeetingIngester {
     this.parser = options.parser ?? new NotionBlockParser();
     this.mapping = options.propertyMapping ?? {};
     this.minContentLength = options.minContentLength ?? MIN_CONTENT_CHAR_THRESHOLD;
+
+    if (options.registry) {
+      this.registry = options.registry;
+    } else if (options.storage) {
+      this.registry = new IngestionRegistry(options.storage);
+    } else {
+      this.registry = null;
+    }
   }
 
   /**

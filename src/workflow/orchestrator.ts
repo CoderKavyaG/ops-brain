@@ -22,7 +22,33 @@ import type {
   TaskNotificationPayload,
   NotificationResult,
 } from "../notifications/types.js";
-import { ConsoleNotificationAdapter } from "../notifications/notification-service.js";
+import { ConsoleNotificationAdapter, SlackNotificationAdapter } from "../notifications/notification-service.js";
+import { NotificationOutbox } from "../notifications/outbox.js";
+import type { StorageEngine } from "../storage/database.js";
+import type { AuditLedger } from "../storage/audit-ledger.js";
+import {
+  IngestionRegistry,
+  type ClaimMeetingResult,
+} from "../storage/ingestion-registry.js";
+import { computeCanonicalMeetingHash } from "../engine/canonical-meeting-hash.js";
+import { OperationalMemory } from "../storage/operational-memory.js";
+import { IdentityResolver } from "../engine/identity-resolver.js";
+import { TaskContinuityEngine, computeCanonicalTaskFingerprint, normalizeTaskTitle } from "../engine/task-continuity-engine.js";
+import { PersistentDependencyGraph } from "../graph/persistent-dependency-graph.js";
+import { DecisionTracker } from "../engine/decision-tracker.js";
+import { OperationalContextService } from "../services/operational-context.js";
+import { RiskRepository } from "../storage/risk-repository.js";
+import { OperationalRiskEngine } from "../engine/risk-engine.js";
+import { RiskSnapshotService } from "../services/risk-snapshot-service.js";
+import { BriefingEngine } from "../services/briefing-engine.js";
+import { CoordinationRepository } from "../storage/coordination-repository.js";
+import { NotificationPolicyEngine } from "../engine/notification-policy-engine.js";
+import { ProactiveDispatchService } from "../services/proactive-dispatch-service.js";
+import { ScheduledDigestService } from "../services/scheduled-digest-service.js";
+import { EscalationEngine } from "../engine/escalation-engine.js";
+import { MitigationService } from "../services/mitigation-service.js";
+import type { ContinuityEvaluationResult } from "../contracts/operational-memory.js";
+import type { RiskSnapshot, OperationalBriefing } from "../contracts/risk-engine.js";
 import type {
   WorkflowRunInput,
   WorkflowRunResult,
@@ -58,6 +84,9 @@ export interface WorkflowOrchestratorOptions {
   schemaMappingConfig?: TasksPropertyMappingConfig;
   authenticator?: ActorAuthenticator;
   notificationService?: NotificationService;
+  storage?: StorageEngine;
+  outbox?: NotificationOutbox;
+  ingestionRegistry?: IngestionRegistry;
   nowIso?: string;
 }
 
@@ -87,6 +116,25 @@ export class OpsBrainWorkflowOrchestrator {
   private readonly authenticator: ActorAuthenticator;
   private readonly notificationService: NotificationService;
   private readonly stateEngine: StateTransitionEngine;
+  private readonly outbox: NotificationOutbox | null;
+  private readonly ingestionRegistry: IngestionRegistry | null;
+  private readonly storage?: StorageEngine;
+  private readonly operationalMemory: OperationalMemory | null;
+  private readonly taskContinuityEngine: TaskContinuityEngine | null;
+  private readonly identityResolver: IdentityResolver | null;
+  private readonly persistentDependencyGraph: PersistentDependencyGraph | null;
+  private readonly decisionTracker: DecisionTracker | null;
+  private readonly operationalContext: OperationalContextService | null;
+  private readonly riskRepository: RiskRepository | null;
+  private readonly riskEngine: OperationalRiskEngine | null;
+  private readonly riskSnapshotService: RiskSnapshotService | null;
+  private readonly briefingEngine: BriefingEngine | null;
+  private readonly coordinationRepository: CoordinationRepository | null;
+  private readonly notificationPolicyEngine: NotificationPolicyEngine | null;
+  private readonly proactiveDispatchService: ProactiveDispatchService | null;
+  private readonly scheduledDigestService: ScheduledDigestService | null;
+  private readonly escalationEngine: EscalationEngine | null;
+  private readonly mitigationService: MitigationService | null;
 
   // Ingestion cache to prevent unnecessary reprocessing of identical meeting content
   private readonly processedMeetingCache = new Map<string, { contentHash: string; version: number; lastProcessedAt: string }>();
@@ -96,11 +144,86 @@ export class OpsBrainWorkflowOrchestrator {
   private readonly dispatchedNotificationRegistry = new Set<string>();
 
   getDispatchedNotificationKeys(): readonly string[] {
+    if (this.outbox) {
+      const fromOutbox = this.outbox
+        .getAllDispatches()
+        .filter((d) => d.status === "SENT")
+        .map((d) => d.dispatchKey);
+      return Array.from(new Set([...this.dispatchedNotificationRegistry, ...fromOutbox]));
+    }
     return Array.from(this.dispatchedNotificationRegistry);
   }
 
   clearNotificationRegistry(): void {
     this.dispatchedNotificationRegistry.clear();
+  }
+
+  getAuditLedger(): AuditLedger | null {
+    return this.stateEngine.getAuditLedger();
+  }
+
+  getIngestionRegistry(): IngestionRegistry | null {
+    return this.ingestionRegistry;
+  }
+
+  getOperationalMemory(): OperationalMemory | null {
+    return this.operationalMemory;
+  }
+
+  getOperationalContext(): OperationalContextService | null {
+    return this.operationalContext;
+  }
+
+  getRiskRepository(): RiskRepository | null {
+    return this.riskRepository;
+  }
+
+  getRiskEngine(): OperationalRiskEngine | null {
+    return this.riskEngine;
+  }
+
+  getRiskSnapshotService(): RiskSnapshotService | null {
+    return this.riskSnapshotService;
+  }
+
+  getBriefingEngine(): BriefingEngine | null {
+    return this.briefingEngine;
+  }
+
+  getTaskContinuityEngine(): TaskContinuityEngine | null {
+    return this.taskContinuityEngine;
+  }
+
+  getDecisionTracker(): DecisionTracker | null {
+    return this.decisionTracker;
+  }
+
+  getPersistentDependencyGraph(): PersistentDependencyGraph | null {
+    return this.persistentDependencyGraph;
+  }
+
+  getCoordinationRepository(): CoordinationRepository | null {
+    return this.coordinationRepository;
+  }
+
+  getNotificationPolicyEngine(): NotificationPolicyEngine | null {
+    return this.notificationPolicyEngine;
+  }
+
+  getProactiveDispatchService(): ProactiveDispatchService | null {
+    return this.proactiveDispatchService;
+  }
+
+  getDigestService(): ScheduledDigestService | null {
+    return this.scheduledDigestService;
+  }
+
+  getEscalationEngine(): EscalationEngine | null {
+    return this.escalationEngine;
+  }
+
+  getMitigationService(): MitigationService | null {
+    return this.mitigationService;
   }
 
   constructor(options: WorkflowOrchestratorOptions) {
@@ -112,6 +235,68 @@ export class OpsBrainWorkflowOrchestrator {
     this.schemaMappingConfig = options.schemaMappingConfig ?? {};
     this.authenticator = options.authenticator ?? new DisabledProductionAuthenticator();
     this.notificationService = options.notificationService ?? new ConsoleNotificationAdapter(() => {});
+    this.storage = options.storage;
+
+    if (options.storage) {
+      this.operationalMemory = new OperationalMemory(options.storage);
+      this.taskContinuityEngine = new TaskContinuityEngine(this.operationalMemory);
+      this.identityResolver = new IdentityResolver(this.operationalMemory);
+      this.persistentDependencyGraph = new PersistentDependencyGraph(this.operationalMemory);
+      this.decisionTracker = new DecisionTracker(this.operationalMemory);
+      this.operationalContext = new OperationalContextService(this.operationalMemory);
+      this.riskRepository = new RiskRepository(options.storage.db);
+      this.riskEngine = new OperationalRiskEngine(this.operationalMemory, this.riskRepository);
+      this.riskSnapshotService = new RiskSnapshotService(this.riskEngine, this.riskRepository);
+      this.briefingEngine = new BriefingEngine(this.riskRepository, this.operationalMemory);
+
+      // Seed people into operational memory
+      for (const member of this.teamDirectory) {
+        this.operationalMemory.upsertPerson({
+          id: member.id,
+          displayName: member.name,
+          primaryEmail: member.email,
+          role: member.role ?? null,
+          aliases: member.aliases ?? [],
+        });
+      }
+
+      // Seed projects into operational memory
+      for (const project of this.projectDirectory) {
+        this.operationalMemory.upsertProject({
+          id: project.id,
+          name: project.name,
+          code: project.code ?? null,
+          aliases: project.aliases ?? [],
+        });
+      }
+    } else {
+      this.operationalMemory = null;
+      this.taskContinuityEngine = null;
+      this.identityResolver = null;
+      this.persistentDependencyGraph = null;
+      this.decisionTracker = null;
+      this.operationalContext = null;
+      this.riskRepository = null;
+      this.riskEngine = null;
+      this.riskSnapshotService = null;
+      this.briefingEngine = null;
+    }
+
+    if (options.outbox) {
+      this.outbox = options.outbox;
+    } else if (options.storage) {
+      this.outbox = new NotificationOutbox(options.storage);
+    } else {
+      this.outbox = null;
+    }
+
+    if (options.ingestionRegistry) {
+      this.ingestionRegistry = options.ingestionRegistry;
+    } else if (options.storage) {
+      this.ingestionRegistry = new IngestionRegistry(options.storage);
+    } else {
+      this.ingestionRegistry = null;
+    }
 
     const defaultSchemaMapping: ResolvedTasksSchemaMapping = {
       isValid: true,
@@ -132,7 +317,24 @@ export class OpsBrainWorkflowOrchestrator {
       client: this.client,
       authenticator: this.authenticator,
       schemaMapping: defaultSchemaMapping,
+      storage: options.storage,
     });
+
+    if (options.storage && this.riskRepository) {
+      this.coordinationRepository = new CoordinationRepository(options.storage);
+      this.notificationPolicyEngine = new NotificationPolicyEngine({}, this.coordinationRepository, this.operationalMemory, this.teamDirectory);
+      this.proactiveDispatchService = new ProactiveDispatchService(this.coordinationRepository, this.outbox, this.notificationService, this.getAuditLedger());
+      this.scheduledDigestService = new ScheduledDigestService(this.coordinationRepository, this.riskRepository, this.notificationPolicyEngine.getConfig());
+      this.escalationEngine = new EscalationEngine(this.coordinationRepository, this.riskRepository, this.operationalMemory, this.notificationPolicyEngine.getConfig(), this.teamDirectory);
+      this.mitigationService = new MitigationService(this.coordinationRepository, this.getAuditLedger());
+    } else {
+      this.coordinationRepository = null;
+      this.notificationPolicyEngine = null;
+      this.proactiveDispatchService = null;
+      this.scheduledDigestService = null;
+      this.escalationEngine = null;
+      this.mitigationService = null;
+    }
   }
 
   /**
@@ -217,22 +419,100 @@ export class OpsBrainWorkflowOrchestrator {
       return this.synthesizeFailureResult(runId, startedAt, startTimeMs, "unknown", sourceIdentity, sourceVersion, events, diagnostics, "FAILED");
     }
 
-    // Idempotency Check: Avoid reprocessing identical meeting content
-    const currentContentHash = crypto.createHash("sha256").update(meetingInput.content.trim()).digest("hex");
-    const cachedIngestion = this.processedMeetingCache.get(meetingInput.id);
-    if (cachedIngestion && cachedIngestion.contentHash === currentContentHash && cachedIngestion.version === sourceVersion) {
-      diagnostics.push({
-        stage: "INGESTION",
-        level: "INFO",
-        message: `Meeting ${meetingInput.id} content and source version (v${sourceVersion}) are unchanged since last run at ${cachedIngestion.lastProcessedAt}. Skipped redundant processing.`,
-      });
-      recordEvent("INGESTION", "SKIPPED", `Meeting content unchanged since ${cachedIngestion.lastProcessedAt}`);
-    } else {
-      this.processedMeetingCache.set(meetingInput.id, {
+    // Idempotency Check & Change Detection
+    const currentContentHash = computeCanonicalMeetingHash(meetingInput, { sourceVersion });
+    let claimResult: ClaimMeetingResult | null = null;
+
+    if (this.ingestionRegistry) {
+      claimResult = this.ingestionRegistry.claimMeeting({
+        meetingId: meetingInput.id,
+        sourceType: input.directMeetingInput ? "DIRECT" : "NOTION",
+        sourceUrl: sourcePageUrl,
         contentHash: currentContentHash,
-        version: sourceVersion,
-        lastProcessedAt: startedAt,
+        sourceVersion,
+        correlationId: runId,
+        nowIso: startedAt,
       });
+
+      if (!claimResult.claimed) {
+        if (claimResult.status === "SKIPPED_UNCHANGED") {
+          diagnostics.push({
+            stage: "INGESTION",
+            level: "INFO",
+            message: `Meeting ${meetingInput.id} content and source version (v${sourceVersion}) are unchanged since last processed run at ${claimResult.lastProcessedAt ?? "earlier"}. Skipped redundant processing.`,
+          });
+          recordEvent("INGESTION", "SKIPPED", `Meeting content unchanged (matched revision v${claimResult.revision})`);
+
+          return {
+            runId,
+            status: "COMPLETED",
+            meetingId: meetingInput.id,
+            sourceIdentity,
+            sourceVersion,
+            isSimulated: Boolean(input.simulationMode || input.dryRun),
+            ingestion: {
+              status: "SKIPPED_UNCHANGED",
+              sourcePageUrl,
+              retrievedAt: startedAt,
+              title: meetingTitle,
+            },
+            extraction: {
+              totalProposals: 0,
+              readyForApproval: 0,
+              needsClarification: 0,
+              proposals: [],
+              graph: null,
+            },
+            diagnostics,
+            events,
+            observability: {
+              startedAt,
+              completedAt: new Date().toISOString(),
+              durationMs: Date.now() - startTimeMs,
+            },
+          };
+        }
+
+        if (claimResult.status === "PROCESSING") {
+          const msg = `Meeting ${meetingInput.id} is currently being processed by another worker (lease active until ${claimResult.leaseExpiresAt ?? "expiry"}). Concurrency lock engaged.`;
+          diagnostics.push({ stage: "INGESTION", level: "WARNING", message: msg });
+          recordEvent("INGESTION", "WARNING", msg);
+          return this.synthesizeFailureResult(runId, startedAt, startTimeMs, meetingInput.id, sourceIdentity, sourceVersion, events, diagnostics, "REJECTED");
+        }
+
+        if (claimResult.status === "FAILED") {
+          const msg = `Meeting ${meetingInput.id} previously reached maximum failure attempts (${claimResult.errorCode ?? "UNKNOWN"}). Ingestion aborted.`;
+          diagnostics.push({ stage: "INGESTION", level: "ERROR", message: msg });
+          recordEvent("INGESTION", "FAILED", msg);
+          return this.synthesizeFailureResult(runId, startedAt, startTimeMs, meetingInput.id, sourceIdentity, sourceVersion, events, diagnostics, "FAILED");
+        }
+      } else {
+        if (claimResult.isChanged) {
+          sourceVersion = claimResult.revision;
+          diagnostics.push({
+            stage: "INGESTION",
+            level: "INFO",
+            message: `Meeting ${meetingInput.id} has changed content. Upgraded to revision v${sourceVersion}.`,
+          });
+          recordEvent("INGESTION", "COMPLETED", `Content modification detected. Processing revision v${sourceVersion}`);
+        }
+      }
+    } else {
+      const cachedIngestion = this.processedMeetingCache.get(meetingInput.id);
+      if (cachedIngestion && cachedIngestion.contentHash === currentContentHash && cachedIngestion.version === sourceVersion) {
+        diagnostics.push({
+          stage: "INGESTION",
+          level: "INFO",
+          message: `Meeting ${meetingInput.id} content and source version (v${sourceVersion}) are unchanged since last run at ${cachedIngestion.lastProcessedAt}. Skipped redundant processing.`,
+        });
+        recordEvent("INGESTION", "SKIPPED", `Meeting content unchanged since ${cachedIngestion.lastProcessedAt}`);
+      } else {
+        this.processedMeetingCache.set(meetingInput.id, {
+          contentHash: currentContentHash,
+          version: sourceVersion,
+          lastProcessedAt: startedAt,
+        });
+      }
     }
 
     // Stage 2: Extraction, Entity Resolution & Dependency Validation
@@ -252,6 +532,18 @@ export class OpsBrainWorkflowOrchestrator {
       const errorMsg = `Pipeline execution failed: ${pipelineErr instanceof Error ? pipelineErr.message : String(pipelineErr)}`;
       diagnostics.push({ stage: "EXTRACTION_VALIDATION", level: "ERROR", message: errorMsg });
       recordEvent("EXTRACTION_VALIDATION", "FAILED", errorMsg);
+
+      if (this.ingestionRegistry && claimResult?.claimed) {
+        this.ingestionRegistry.failMeeting({
+          meetingId: meetingInput.id,
+          revision: claimResult.revision,
+          claimToken: claimResult.claimToken,
+          errorCode: "EXTRACTION_FAILED",
+          errorMessage: errorMsg,
+          nowIso: startedAt,
+        });
+      }
+
       return this.synthesizeFailureResult(runId, startedAt, startTimeMs, meetingInput.id, sourceIdentity, sourceVersion, events, diagnostics, "FAILED");
     }
 
@@ -268,6 +560,34 @@ export class OpsBrainWorkflowOrchestrator {
     );
 
     if (pipelineResult.status === "REJECTED" || totalProposals === 0) {
+      if (this.ingestionRegistry && claimResult?.claimed) {
+        if (pipelineResult.status === "REJECTED") {
+          this.ingestionRegistry.failMeeting({
+            meetingId: meetingInput.id,
+            revision: claimResult.revision,
+            claimToken: claimResult.claimToken,
+            errorCode: "EXTRACTION_REJECTED",
+            errorMessage: "Meeting extraction pipeline rejected or validation failed",
+            diagnostics,
+          });
+        } else {
+          this.ingestionRegistry.completeMeeting({
+            meetingId: meetingInput.id,
+            revision: claimResult.revision,
+            claimToken: claimResult.claimToken,
+            contentHash: currentContentHash,
+            sourceVersion,
+            proposalIds: [],
+            metadata: {
+              totalProposals: 0,
+              readyForApproval: 0,
+              needsClarification: 0,
+            },
+            nowIso: new Date().toISOString(),
+          });
+        }
+      }
+
       return {
         runId,
         status: pipelineResult.status === "REJECTED" ? "REJECTED" : "COMPLETED",
@@ -298,7 +618,245 @@ export class OpsBrainWorkflowOrchestrator {
       };
     }
 
+    // Stage 2b: Operational Memory & Task Continuity
+    let continuityResult: ContinuityEvaluationResult | null = null;
+    if (this.taskContinuityEngine && this.operationalMemory && meetingInput) {
+      recordEvent("OPERATIONAL_MEMORY", "STARTED", `Evaluating task continuity for ${pipelineResult.proposals.length} proposals against operational memory`);
+      continuityResult = this.taskContinuityEngine.evaluateMeetingProposals(
+        pipelineResult.proposals,
+        meetingInput.id
+      );
+
+      for (const match of continuityResult.matches) {
+        const proposal = pipelineResult.proposals.find((p) => p.id === match.proposalTempId);
+        const now = new Date().toISOString();
+        const observedTime = meetingInput.meetingDate ? new Date(meetingInput.meetingDate).toISOString() : now;
+
+        if (match.outcome === "NEW_TASK") {
+          const canonId = `ctask-${crypto.createHash("sha256").update(`${meetingInput.id}:${match.proposalTempId}:${match.proposalTitle}`).digest("hex").slice(0, 10)}`;
+          this.operationalMemory.upsertCanonicalTask({
+            id: canonId,
+            title: match.proposalTitle,
+            normalizedTitle: normalizeTaskTitle(match.proposalTitle),
+            description: proposal?.description ?? null,
+            status: "PROPOSED",
+            priority: "MEDIUM",
+            primaryOwnerId: proposal?.owner.resolvedMemberId ?? null,
+            projectId: proposal?.project.resolvedProjectId ?? null,
+            dueDate: proposal?.dueDate.resolvedDate ?? null,
+            firstObservedMeetingId: meetingInput.id,
+            lastObservedMeetingId: meetingInput.id,
+            firstObservedAt: observedTime,
+            lastObservedAt: observedTime,
+            reviewStatus: "IN_REVIEW",
+            canonicalFingerprint: computeCanonicalTaskFingerprint(match.proposalTitle, proposal?.project.resolvedProjectId ?? null),
+          });
+
+          this.operationalMemory.recordProposalCanonicalLink({
+            proposalId: match.proposalTempId,
+            meetingId: meetingInput.id,
+            canonicalTaskId: canonId,
+            matchType: match.outcome,
+            matchSignals: match.matchSignals,
+            confidence: match.confidence,
+            createdAt: observedTime,
+          });
+
+          this.operationalMemory.recordTaskChange({
+            taskId: canonId,
+            changeType: "CREATED",
+            fieldName: "status",
+            oldValue: null,
+            newValue: "PROPOSED",
+            sourceMeetingId: meetingInput.id,
+            evidenceQuote: match.supportingEvidence,
+            actorType: "EXTRACTION",
+            confidence: match.confidence,
+            createdAt: observedTime,
+          });
+        } else if (match.candidateCanonicalTaskId) {
+          const canonId = match.candidateCanonicalTaskId;
+          const existing = this.operationalMemory.getCanonicalTaskById(canonId);
+
+          if (existing) {
+            // Check if existing task had approved review status, preserve it
+            if (existing.reviewStatus === "APPROVED") {
+              if (proposal) {
+                (proposal as any).reviewStatus = existing.reviewStatus;
+              }
+            }
+
+            // Safety safeguard: if match outcome is ambiguous (POSSIBLE_MATCH_REQUIRES_REVIEW),
+            // do not automatically mutate canonical task state without explicit human confirmation!
+            if (match.outcome === "POSSIBLE_MATCH_REQUIRES_REVIEW") {
+              this.operationalMemory.recordProposalCanonicalLink({
+                proposalId: match.proposalTempId,
+                meetingId: meetingInput.id,
+                canonicalTaskId: canonId,
+                matchType: match.outcome,
+                matchSignals: match.matchSignals,
+                confidence: match.confidence,
+                createdAt: now,
+              });
+              continue;
+            }
+
+            const updatedStatus = (match.proposedChanges.find((c) => c.field === "status")?.toValue as any) ?? existing.status;
+            const updatedOwner = (match.proposedChanges.find((c) => c.field === "primaryOwnerId")?.toValue as string) ?? existing.primaryOwnerId;
+            const updatedDueDate = (match.proposedChanges.find((c) => c.field === "dueDate")?.toValue as string) ?? existing.dueDate;
+            const updatedDescription = (match.proposedChanges.find((c) => c.field === "description")?.toValue as string) ?? existing.description;
+
+            this.operationalMemory.upsertCanonicalTask({
+              ...existing,
+              status: updatedStatus,
+              primaryOwnerId: updatedOwner,
+              dueDate: updatedDueDate,
+              description: updatedDescription,
+              lastObservedMeetingId: meetingInput.id,
+              lastObservedAt: observedTime,
+              version: existing.version + 1,
+            });
+
+            this.operationalMemory.recordProposalCanonicalLink({
+              proposalId: match.proposalTempId,
+              meetingId: meetingInput.id,
+              canonicalTaskId: canonId,
+              matchType: match.outcome,
+              matchSignals: match.matchSignals,
+              confidence: match.confidence,
+              createdAt: observedTime,
+            });
+
+            for (const change of match.proposedChanges) {
+              this.operationalMemory.recordTaskChange({
+                taskId: canonId,
+                changeType: match.outcome === "OWNER_CHANGE" ? "OWNER_CHANGE"
+                  : match.outcome === "DEADLINE_CHANGE" ? "DEADLINE_CHANGE"
+                  : match.outcome === "BLOCKER_ADDED" ? "BLOCKER_ADDED"
+                  : match.outcome === "BLOCKER_RESOLVED" ? "BLOCKER_RESOLVED"
+                  : match.outcome === "STATUS_UPDATE" ? "STATUS_CHANGE"
+                  : "STATUS_CHANGE",
+                fieldName: change.field,
+                oldValue: change.fromValue ? String(change.fromValue) : null,
+                newValue: change.toValue ? String(change.toValue) : null,
+                sourceMeetingId: meetingInput.id,
+                evidenceQuote: match.supportingEvidence,
+                actorType: "EXTRACTION",
+                confidence: match.confidence,
+                createdAt: observedTime,
+              });
+            }
+          }
+        }
+      }
+
+      // Persist graph dependencies into persistent dependency graph
+      if (this.persistentDependencyGraph && pipelineResult.graphResult?.edges) {
+        for (const edge of pipelineResult.graphResult.edges) {
+          const prereqCanonId = this.operationalMemory.getCanonicalTaskIdForProposal(edge.prerequisiteTaskId, meetingInput.id) ?? edge.prerequisiteTaskId;
+          const depCanonId = this.operationalMemory.getCanonicalTaskIdForProposal(edge.dependentTaskId, meetingInput.id) ?? edge.dependentTaskId;
+
+          if (this.operationalMemory.getCanonicalTaskById(prereqCanonId) && this.operationalMemory.getCanonicalTaskById(depCanonId)) {
+            const decl = edge.declarations[0];
+            this.persistentDependencyGraph.addDependency({
+              prerequisiteTaskId: prereqCanonId,
+              dependentTaskId: depCanonId,
+              relationshipType: decl?.relationshipType ?? "DEPENDS_ON",
+              sourceMeetingId: meetingInput.id,
+              evidenceQuote: decl?.evidenceQuote ?? "Derived from meeting dependency declaration",
+            });
+          }
+        }
+      }
+
+      recordEvent("OPERATIONAL_MEMORY", "COMPLETED", `Operational memory updated: ${continuityResult.newTasksCount} new tasks, ${continuityResult.existingUpdatesCount} updates, ${continuityResult.reviewRequiredCount} reviews required`);
+    }
+
+    // Stage 2c: Operational Risk Evaluation & Briefing Generation
+    let riskSnapshot: RiskSnapshot | null = null;
+    let briefing: OperationalBriefing | null = null;
+    if (this.riskSnapshotService && this.briefingEngine) {
+      recordEvent("RISK_EVALUATION", "STARTED", "Evaluating operational risks and generating briefing");
+      const asOf = meetingInput ? meetingInput.meetingDate || startedAt : startedAt;
+      riskSnapshot = this.riskSnapshotService.generateSnapshot(asOf);
+      briefing = this.briefingEngine.generateBriefing(riskSnapshot);
+      recordEvent(
+        "RISK_EVALUATION",
+        "COMPLETED",
+        `Identified ${riskSnapshot.totalRisks} active risk(s) (${riskSnapshot.countsBySeverity.CRITICAL} critical, ${riskSnapshot.countsBySeverity.HIGH} high). Generated briefing ${briefing.id}.`,
+        {
+          totalRisks: riskSnapshot.totalRisks,
+          criticalRisks: riskSnapshot.countsBySeverity.CRITICAL,
+          highRisks: riskSnapshot.countsBySeverity.HIGH,
+          briefingId: briefing.id,
+        }
+      );
+    }
+
+    // Stage 2d: Proactive Notification Evaluation & Dispatch
+    let proactiveNotifSummary: WorkflowRunResult["proactiveNotifications"];
+    if (this.notificationPolicyEngine && this.proactiveDispatchService && riskSnapshot) {
+      recordEvent("PROACTIVE_NOTIFICATIONS", "STARTED", "Evaluating proactive notifications from operational risk snapshot");
+      const asOf = meetingInput ? meetingInput.meetingDate || startedAt : startedAt;
+      const batchEval = this.notificationPolicyEngine.evaluateBatch(riskSnapshot.activeRisks, {
+        asOfDate: asOf,
+        correlationId: runId,
+      });
+
+      let dispatchedCount = 0;
+      if (batchEval.approved.length > 0 && input.notifyActivated !== false) {
+        const dispatchRes = await this.proactiveDispatchService.dispatchApproved({
+          asOfDate: asOf,
+          correlationId: runId,
+        });
+        dispatchedCount = dispatchRes.dispatched;
+      }
+
+      proactiveNotifSummary = {
+        evaluated: batchEval.evaluated,
+        approved: batchEval.approved.length,
+        dispatched: dispatchedCount,
+        pendingApproval: batchEval.pendingApproval.length,
+        suppressed: batchEval.suppressed.length,
+      };
+
+      recordEvent(
+        "PROACTIVE_NOTIFICATIONS",
+        "COMPLETED",
+        `Evaluated ${batchEval.evaluated} risk(s): ${batchEval.approved.length} approved, ${dispatchedCount} dispatched, ${batchEval.pendingApproval.length} pending approval, ${batchEval.suppressed.length} suppressed.`,
+        { ...proactiveNotifSummary }
+      );
+    }
+
     // Stage 3: Notion Proposal Write-Back
+    // Phase 5: Proposal Continuity & Supersession across meeting revisions
+    if (this.storage) {
+      try {
+        const queryStmt = this.storage.db.prepare(
+          "SELECT proposal_id, title, canonical_hash, review_status, execution_status FROM task_proposals WHERE meeting_id = ?;"
+        );
+        const existingRecords = queryStmt.all(meetingInput.id) as any[];
+        const existingByTitle = new Map(
+          existingRecords.map((r) => [r.title.toLowerCase().trim(), r])
+        );
+
+        for (const p of pipelineResult.proposals) {
+          const match = existingByTitle.get(p.title.toLowerCase().trim());
+          if (match && (match.review_status === "APPROVED" || match.review_status === "ACTIVE")) {
+            // Preserve approved/active status for unchanged tasks across meeting revisions
+            (p as any).reviewStatus = match.review_status;
+            diagnostics.push({
+              stage: "EXTRACTION_VALIDATION",
+              level: "INFO",
+              message: `Task proposal "${p.title}" was previously ${match.review_status}. Preserved status under human review boundary.`,
+            });
+          }
+        }
+      } catch {
+        // Non-fatal if query fails
+      }
+    }
+
     const targetDbId = input.tasksDatabaseId ?? this.defaultTasksDatabaseId;
     let writeBackResult: WorkflowRunResult["writeBack"];
 
@@ -603,7 +1161,10 @@ export class OpsBrainWorkflowOrchestrator {
 
         // Safety Invariant 4: Deduplication registry check (at-least-once with deduplication)
         const deduplicationKey = `${meetingInput.id}:${p.id}:v${sourceVersion}:ACTIVE`;
-        if (this.dispatchedNotificationRegistry.has(deduplicationKey)) {
+        if (
+          (this.outbox && this.outbox.isDeliveredOrUncertain(deduplicationKey)) ||
+          this.dispatchedNotificationRegistry.has(deduplicationKey)
+        ) {
           diagnostics.push({
             stage: "NOTIFICATION",
             level: "INFO",
@@ -690,6 +1251,24 @@ export class OpsBrainWorkflowOrchestrator {
     }
 
     const completedAt = new Date().toISOString();
+
+    if (this.ingestionRegistry && claimResult?.claimed) {
+      this.ingestionRegistry.completeMeeting({
+        meetingId: meetingInput.id,
+        revision: claimResult.revision,
+        claimToken: claimResult.claimToken,
+        contentHash: currentContentHash,
+        sourceVersion,
+        proposalIds: pipelineResult.proposals.map((p) => p.id),
+        metadata: {
+          totalProposals,
+          readyForApproval,
+          needsClarification,
+        },
+        nowIso: completedAt,
+      });
+    }
+
     return {
       runId,
       status: overallStatus,
@@ -710,6 +1289,10 @@ export class OpsBrainWorkflowOrchestrator {
         proposals: pipelineResult.proposals,
         graph: pipelineResult.graphResult,
       },
+      continuity: continuityResult ?? undefined,
+      riskSnapshot: riskSnapshot ?? undefined,
+      briefing: briefing ?? undefined,
+      proactiveNotifications: proactiveNotifSummary,
       writeBack: writeBackResult,
       approval: approvalResult,
       activation: activationResult,
@@ -837,7 +1420,10 @@ export class OpsBrainWorkflowOrchestrator {
     }
 
     const deduplicationKey = `${request.meetingId}:${request.proposalId}:v${request.expectedVersion}:ACTIVE`;
-    if (this.dispatchedNotificationRegistry.has(deduplicationKey)) {
+    if (
+      (this.outbox && this.outbox.isDeliveredOrUncertain(deduplicationKey)) ||
+      this.dispatchedNotificationRegistry.has(deduplicationKey)
+    ) {
       return {
         transitionResult,
         notificationResult: {

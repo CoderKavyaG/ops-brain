@@ -1,6 +1,8 @@
 import type { NotionApiClient } from "../integrations/notion/client.js";
 import { NotionApiError } from "../integrations/notion/client.js";
 import type { ResolvedTasksSchemaMapping } from "../integrations/notion/types.js";
+import type { StorageEngine } from "../storage/database.js";
+import { AuditLedger, type DurableAuditEvent } from "../storage/audit-ledger.js";
 import {
   DisabledProductionAuthenticator,
   type ProposalLifecycleState,
@@ -12,6 +14,14 @@ import {
   type AuditLogEntry,
   type TransitionResult,
 } from "./types.js";
+
+export interface StateTransitionEngineOptions {
+  client: NotionApiClient;
+  authenticator?: ActorAuthenticator;
+  schemaMapping?: ResolvedTasksSchemaMapping;
+  storage?: StorageEngine;
+  auditLedger?: AuditLedger;
+}
 
 function extractPlainText(prop: any): string | null {
   if (prop?.type === "rich_text" && Array.isArray(prop.rich_text)) {
@@ -59,12 +69,10 @@ export class StateTransitionEngine {
   private readonly client: NotionApiClient;
   private readonly authenticator: ActorAuthenticator;
   private readonly schemaMapping?: ResolvedTasksSchemaMapping;
+  private readonly auditLedger: AuditLedger | null;
 
   /**
-   * Prototype-only in-memory storage.
-   * NOTE: In a multi-worker or persistent production deployment, this in-memory log and replay
-   * cache must be backed by a durable persistent store. Replay protection across process restarts
-   * is guaranteed by reading the live Notion page version, status, and proposal hash.
+   * In-memory cache for fast-path retrieval and fallback when SQLite storage is not supplied.
    */
   private readonly auditLog: AuditLogEntry[] = [];
   private readonly processedApprovals = new Map<string, TransitionResult>();
@@ -72,15 +80,49 @@ export class StateTransitionEngine {
   private readonly inFlightApprovals = new Map<string, Promise<TransitionResult>>();
   private readonly inFlightActivations = new Map<string, Promise<TransitionResult>>();
 
-  constructor(options: {
-    client: NotionApiClient;
-    authenticator?: ActorAuthenticator;
-    schemaMapping?: ResolvedTasksSchemaMapping;
-  }) {
+  constructor(options: StateTransitionEngineOptions) {
     this.client = options.client;
     // Default to DisabledProductionAuthenticator to fail closed in production without configured provider
     this.authenticator = options.authenticator ?? new DisabledProductionAuthenticator();
     this.schemaMapping = options.schemaMapping;
+
+    if (options.auditLedger) {
+      this.auditLedger = options.auditLedger;
+    } else if (options.storage) {
+      this.auditLedger = new AuditLedger(options.storage);
+    } else {
+      this.auditLedger = null;
+    }
+  }
+
+  private recordAuditEvent(
+    entry: AuditLogEntry,
+    extra?: { correlationId?: string; details?: Record<string, unknown> }
+  ): void {
+    this.auditLog.push(entry);
+
+    if (this.auditLedger) {
+      this.auditLedger.appendTransitionEvent({
+        eventId: entry.id,
+        entityId: entry.proposalId,
+        meetingId: entry.meetingId,
+        pageId: entry.pageId,
+        fromState: entry.fromState,
+        toState: entry.toState,
+        action: entry.action,
+        actorId: entry.actorId,
+        actorName: entry.actorName,
+        authMethod: entry.authMethod,
+        proposalVersion: entry.expectedVersion,
+        proposalHash: entry.expectedHash,
+        reason: entry.reason,
+        success: entry.success,
+        errorMessage: entry.error,
+        correlationId: extra?.correlationId,
+        details: extra?.details,
+        createdAt: entry.timestamp,
+      });
+    }
   }
 
   /**
@@ -232,7 +274,7 @@ export class StateTransitionEngine {
           action: "APPROVE",
           success: true,
         };
-        this.auditLog.push(auditEntry);
+        this.recordAuditEvent(auditEntry);
         const res: TransitionResult = {
           success: true,
           proposalId: request.proposalId,
@@ -555,7 +597,31 @@ export class StateTransitionEngine {
       reason: request.rejectionReason,
       success: true,
     };
-    this.auditLog.push(auditEntry);
+
+    try {
+      this.recordAuditEvent(auditEntry);
+    } catch (auditErr) {
+      const storageErrorMsg = `Failed to record durable audit event: ${
+        auditErr instanceof Error ? auditErr.message : String(auditErr)
+      }`;
+      diagnostics.push({ level: "ERROR", message: storageErrorMsg });
+      return {
+        success: false,
+        proposalId: request.proposalId,
+        pageId: request.pageId,
+        previousState: currentState,
+        newState: currentState,
+        version: liveVersion,
+        auditEntry: {
+          ...auditEntry,
+          toState: currentState,
+          success: false,
+          error: storageErrorMsg,
+        },
+        error: storageErrorMsg,
+        diagnostics,
+      };
+    }
 
     const result: TransitionResult = {
       success: true,
@@ -805,7 +871,7 @@ export class StateTransitionEngine {
         action: "ACTIVATE",
         success: true,
       };
-      this.auditLog.push(auditEntry);
+      this.recordAuditEvent(auditEntry);
       const res: TransitionResult = {
         success: true,
         proposalId: request.proposalId,
@@ -914,7 +980,31 @@ export class StateTransitionEngine {
       action: "ACTIVATE",
       success: true,
     };
-    this.auditLog.push(auditEntry);
+
+    try {
+      this.recordAuditEvent(auditEntry);
+    } catch (auditErr) {
+      const storageErrorMsg = `Failed to record durable audit event: ${
+        auditErr instanceof Error ? auditErr.message : String(auditErr)
+      }`;
+      diagnostics.push({ level: "ERROR", message: storageErrorMsg });
+      return {
+        success: false,
+        proposalId: request.proposalId,
+        pageId: request.pageId,
+        previousState: "APPROVED",
+        newState: "APPROVED",
+        version: liveVersion,
+        auditEntry: {
+          ...auditEntry,
+          toState: "APPROVED",
+          success: false,
+          error: storageErrorMsg,
+        },
+        error: storageErrorMsg,
+        diagnostics,
+      };
+    }
 
     const result: TransitionResult = {
       success: true,
@@ -932,10 +1022,59 @@ export class StateTransitionEngine {
   }
 
   /**
-   * Returns immutable copy of the audit log.
+   * Returns copy of the audit log (reading from durable SQLite ledger if available).
    */
   getAuditLog(): readonly AuditLogEntry[] {
+    if (this.auditLedger) {
+      const recent = this.auditLedger.getRecentEvents(1000);
+      const mapped = [...recent].reverse().map((d) => ({
+        id: d.eventId,
+        timestamp: d.createdAt,
+        proposalId: d.entityId,
+        meetingId: d.meetingId ?? "",
+        pageId: d.pageId ?? "",
+        fromState: d.fromState,
+        toState: d.toState,
+        expectedVersion: d.proposalVersion,
+        expectedHash: d.proposalHash,
+        actorId: d.actorId,
+        actorName: d.actorName,
+        authMethod: d.authMethod as any,
+        action: d.action as any,
+        reason: d.reason,
+        success: d.success,
+        error: d.errorMessage,
+      }));
+      return Object.freeze(mapped);
+    }
     return Object.freeze([...this.auditLog]);
+  }
+
+  /**
+   * Returns the underlying AuditLedger instance if database-backed.
+   */
+  getAuditLedger(): AuditLedger | null {
+    return this.auditLedger;
+  }
+
+  /**
+   * Returns all audit events for a given proposal ordered chronologically.
+   */
+  getAuditHistory(proposalId: string): readonly DurableAuditEvent[] {
+    if (this.auditLedger) {
+      return this.auditLedger.getEventsForEntity(proposalId);
+    }
+    return [];
+  }
+
+  /**
+   * Returns recent audit events globally.
+   */
+  getRecentAuditEvents(limit = 50): readonly DurableAuditEvent[] {
+    if (this.auditLedger) {
+      return this.auditLedger.getRecentEvents(limit);
+    }
+    return [];
   }
 
   private mapToLifecycleState(notionStatus: string): ProposalLifecycleState {
@@ -981,7 +1120,12 @@ export class StateTransitionEngine {
       success: false,
       error: errorMessage,
     };
-    this.auditLog.push(auditEntry);
+
+    try {
+      this.recordAuditEvent(auditEntry);
+    } catch {
+      // In failure recording, in-memory log has the entry; storage error does not mask original error
+    }
 
     return {
       success: false,

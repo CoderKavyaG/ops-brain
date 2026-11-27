@@ -4,6 +4,8 @@ import type { DependencyGraphResult } from "../graph/types.js";
 import type { ProposalWriteResult } from "../integrations/notion/types.js";
 import type { TransitionResult, UntrustedActorContext } from "../engine/types.js";
 import type { NotificationResult } from "../notifications/types.js";
+import type { ContinuityEvaluationResult } from "../contracts/operational-memory.js";
+import type { RiskSnapshot, OperationalBriefing } from "../contracts/risk-engine.js";
 
 export interface HumanApprovalInput {
   proposalId: string;
@@ -37,6 +39,9 @@ export interface TaskActivationResult {
 export type WorkflowStage =
   | "INGESTION"
   | "EXTRACTION_VALIDATION"
+  | "OPERATIONAL_MEMORY"
+  | "RISK_EVALUATION"
+  | "PROACTIVE_NOTIFICATIONS"
   | "NOTION_WRITEBACK"
   | "HUMAN_APPROVAL"
   | "TASK_ACTIVATION"
@@ -85,6 +90,16 @@ export interface WorkflowRunResult {
     needsClarification: number;
     proposals: TaskProposal[];
     graph: DependencyGraphResult | null;
+  };
+  continuity?: ContinuityEvaluationResult;
+  riskSnapshot?: RiskSnapshot;
+  briefing?: OperationalBriefing;
+  proactiveNotifications?: {
+    evaluated: number;
+    approved: number;
+    dispatched: number;
+    pendingApproval: number;
+    suppressed: number;
   };
   writeBack?: {
     databaseId?: string;

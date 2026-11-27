@@ -12,6 +12,7 @@ import {
   type SlackUserMappingProvider,
   StaticSlackUserMappingProvider,
 } from "./slack-user-mapping.js";
+import type { NotificationOutbox } from "./outbox.js";
 
 /**
  * Deterministic console notification adapter for local testing, demo CLI, and observability.
@@ -86,6 +87,7 @@ export interface SlackNotificationAdapterConfig {
   isEnabled?: boolean;
   slackClient?: ISlackApiClient;
   userMappingProvider?: SlackUserMappingProvider;
+  outbox?: NotificationOutbox;
 }
 
 /**
@@ -100,7 +102,7 @@ export interface SlackNotificationAdapterConfig {
  * - Resolves Slack user ID strictly via SlackUserMappingProvider (never fuzzy-matches).
  * - Opens a direct message conversation via conversations.open.
  * - Dispatches message via chat.postMessage with Block Kit layout and fallback text.
- * - Enforces intra-process deduplication to prevent accidental double-posting.
+ * - Enforces durable outbox deduplication when provided, preventing duplicate posts across restarts.
  * - Clearly documents that API acceptance does not guarantee human read receipt.
  * - Never leaks bot tokens or credentials in logs or errors.
  */
@@ -108,12 +110,14 @@ export class SlackNotificationAdapter implements NotificationService {
   private readonly config: SlackNotificationAdapterConfig;
   private readonly slackClient: ISlackApiClient | null;
   private readonly userMappingProvider: SlackUserMappingProvider;
+  private readonly outbox: NotificationOutbox | null;
   private readonly sentTaskIds = new Set<string>();
 
   constructor(config: SlackNotificationAdapterConfig = {}) {
     this.config = config;
     this.userMappingProvider =
       config.userMappingProvider ?? new StaticSlackUserMappingProvider({});
+    this.outbox = config.outbox ?? null;
 
     if (config.slackClient) {
       this.slackClient = config.slackClient;
@@ -124,22 +128,26 @@ export class SlackNotificationAdapter implements NotificationService {
     }
   }
 
+  getOutbox(): NotificationOutbox | null {
+    return this.outbox;
+  }
+
   async sendTaskNotification(payload: TaskNotificationPayload): Promise<NotificationResult> {
     const deliveredAt = new Date().toISOString();
+    const recipient = payload.assignedTeammateName ?? payload.assignedTeammateId ?? "Unassigned";
+    const dispatchKey = `${payload.meetingId ?? "meeting"}:${payload.taskId}:v${payload.proposalVersion ?? 1}:ACTIVE`;
 
     // 1. Validate assignee presence
     if (!payload.assignedTeammateId) {
       return {
         success: false,
         channel: "SLACK",
-        recipient: payload.assignedTeammateName ?? "Unassigned",
+        recipient,
         deliveredAt,
         statusMessage: "Task lacks a resolved assignee ID; cannot resolve Slack recipient.",
         error: "UNRESOLVED_ASSIGNEE: Missing teammate ID for Slack recipient mapping.",
       };
     }
-
-    const recipient = payload.assignedTeammateName ?? payload.assignedTeammateId;
 
     // 2. Validate configuration
     if (!this.config.isEnabled || !this.slackClient) {
@@ -153,15 +161,73 @@ export class SlackNotificationAdapter implements NotificationService {
       };
     }
 
-    // 3. Intra-process idempotency check
-    if (this.sentTaskIds.has(payload.taskId)) {
-      return {
-        success: true,
+    // 3. Deduplication check (Durable Outbox priority, fallback to in-memory)
+    if (this.outbox) {
+      const enqueueRes = this.outbox.enqueue({
+        dispatchKey,
+        taskId: payload.taskId,
         channel: "SLACK",
-        recipient,
-        deliveredAt,
-        statusMessage: `Notification for task ${payload.taskId} was already sent in this process; duplicate suppressed.`,
-      };
+        recipientId: payload.assignedTeammateId,
+        notificationType: "TASK_ACTIVATED",
+        payload: payload as unknown as Record<string, unknown>,
+      });
+
+      if (enqueueRes.action === "ALREADY_SENT") {
+        return {
+          success: true,
+          channel: "SLACK",
+          recipient,
+          deliveredAt: enqueueRes.record.deliveredAt ?? deliveredAt,
+          statusMessage: `DURABLE_DEDUPLICATION: Notification for task ${payload.taskId} (${dispatchKey}) was already delivered in prior run; duplicate suppressed.`,
+        };
+      }
+
+      if (enqueueRes.action === "DELIVERY_UNCERTAIN") {
+        return {
+          success: false,
+          channel: "SLACK",
+          recipient,
+          deliveredAt,
+          statusMessage: `DELIVERY_UNCERTAIN: Notification ${dispatchKey} was previously in-flight during a crash or network drop. Blind retry suppressed to avoid duplicate message.`,
+          error: "DELIVERY_UNCERTAIN: Previous delivery outcome is unknown; duplicate dispatch suppressed.",
+        };
+      }
+
+      if (enqueueRes.action === "ALREADY_PROCESSING") {
+        return {
+          success: false,
+          channel: "SLACK",
+          recipient,
+          deliveredAt,
+          statusMessage: `CONCURRENT_DISPATCH_CONFLICT: Notification ${dispatchKey} is currently claimed by another active worker.`,
+          error: "CONCURRENT_DISPATCH_CONFLICT: Notification is actively claimed by another worker.",
+        };
+      }
+
+      // Claim dispatch lock atomically
+      const claimToken = `worker-${crypto.randomUUID()}`;
+      const claimed = this.outbox.claim(dispatchKey, claimToken);
+      if (!claimed) {
+        return {
+          success: false,
+          channel: "SLACK",
+          recipient,
+          deliveredAt,
+          statusMessage: `CLAIM_FAILED: Could not acquire atomic lock for dispatch ${dispatchKey}.`,
+          error: "CLAIM_FAILED: Dispatch already claimed or max attempts exhausted.",
+        };
+      }
+    } else {
+      // Intra-process fallback when no outbox is configured
+      if (this.sentTaskIds.has(payload.taskId)) {
+        return {
+          success: true,
+          channel: "SLACK",
+          recipient,
+          deliveredAt,
+          statusMessage: `Notification for task ${payload.taskId} was already sent in this process; duplicate suppressed.`,
+        };
+      }
     }
 
     // 4. Resolve Slack user ID
@@ -172,6 +238,12 @@ export class SlackNotificationAdapter implements NotificationService {
       );
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
+      if (this.outbox) {
+        this.outbox.markFailed(dispatchKey, {
+          errorMessage: `MAPPING_RESOLUTION_ERROR: ${msg}`,
+          isPermanent: true,
+        });
+      }
       return {
         success: false,
         channel: "SLACK",
@@ -183,6 +255,12 @@ export class SlackNotificationAdapter implements NotificationService {
     }
 
     if (!slackUserId) {
+      if (this.outbox) {
+        this.outbox.markFailed(dispatchKey, {
+          errorMessage: `UNMAPPED_SLACK_USER: Teammate '${recipient}' has no mapped Slack user ID.`,
+          isPermanent: true,
+        });
+      }
       return {
         success: false,
         channel: "SLACK",
@@ -198,9 +276,39 @@ export class SlackNotificationAdapter implements NotificationService {
       const channelId = await this.slackClient.openConversation(slackUserId);
 
       const message = this.buildTaskMessage(payload, recipient, slackUserId);
-      const postResult = await this.slackClient.postMessage(channelId, message);
 
-      // Record dispatch
+      let postResult: { channel: string; ts: string };
+      try {
+        postResult = await this.slackClient.postMessage(channelId, message);
+      } catch (postErr: unknown) {
+        if (
+          postErr instanceof SlackApiError &&
+          (postErr.category === "NETWORK_ERROR" || postErr.category === "TIMEOUT")
+        ) {
+          if (this.outbox) {
+            this.outbox.markDeliveryUncertain(dispatchKey, {
+              errorMessage: `Network error or timeout during postMessage: ${postErr.message}`,
+            });
+          }
+          return {
+            success: false,
+            channel: "SLACK",
+            recipient: `${recipient} (${slackUserId})`,
+            deliveredAt,
+            statusMessage: `DELIVERY_UNCERTAIN: Network error or timeout during postMessage: ${postErr.message}. Blind retry suppressed.`,
+            error: `DELIVERY_UNCERTAIN: ${postErr.message}`,
+          };
+        }
+        throw postErr;
+      }
+
+      // Record dispatch in outbox and memory
+      if (this.outbox) {
+        this.outbox.markSent(dispatchKey, {
+          deliveredAt,
+          responseMetadata: { channel: postResult.channel, ts: postResult.ts },
+        });
+      }
       this.sentTaskIds.add(payload.taskId);
 
       return {
@@ -212,6 +320,22 @@ export class SlackNotificationAdapter implements NotificationService {
       };
     } catch (err: unknown) {
       if (err instanceof SlackApiError) {
+        if (err.isTransient) {
+          if (this.outbox) {
+            this.outbox.markRetryableFailure(dispatchKey, {
+              errorMessage: err.message,
+              retryAfterSeconds: err.retryAfterSeconds,
+            });
+          }
+        } else {
+          if (this.outbox) {
+            this.outbox.markFailed(dispatchKey, {
+              errorMessage: `${err.slackErrorCode}: ${err.message}`,
+              isPermanent: true,
+            });
+          }
+        }
+
         return {
           success: false,
           channel: "SLACK",
@@ -222,7 +346,14 @@ export class SlackNotificationAdapter implements NotificationService {
         };
       }
 
+      // Network abort, timeout, or unexpected drop -> mark DELIVERY_UNCERTAIN
       const msg = err instanceof Error ? err.message : String(err);
+      if (this.outbox) {
+        this.outbox.markDeliveryUncertain(dispatchKey, {
+          errorMessage: `Unexpected failure or connection drop: ${msg}`,
+        });
+      }
+
       return {
         success: false,
         channel: "SLACK",
